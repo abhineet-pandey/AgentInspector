@@ -94,6 +94,7 @@ interface RateLimitSnapshot {
   usedPercent: number;
   windowMinutes?: number;
   resetsAt?: number;
+  observedAt?: number;
 }
 
 interface ProviderResetClock {
@@ -200,6 +201,7 @@ interface ModelBreakdown {
   unknownTokenMessages: number;
   quotaRemainingPercentage?: number;
   quotaResetAt?: string;
+  recentMessages: MessageRecord[];
   source: string;
 }
 
@@ -211,6 +213,8 @@ interface PermissionSnapshot {
   persistentStorage: boolean;
   privateProviderTelemetry: boolean;
 }
+
+type PrivacyRisk = 'safe' | 'sensitive' | 'danger';
 
 const manualSessions = new Map<string, { name: string; createdAt: number }>();
 const resetMarkers = new Map<string, number>();
@@ -682,7 +686,7 @@ function getAgentSnapshots(): AgentSnapshot[] {
     const resetAt = resetMarkers.get(profile.id);
     const manualMessages = getMessageRecords(profile.id, resetAt);
     const usageMessages = getUsageFileMessages(matchedUsageFiles, resetAt);
-    const messages = [...manualMessages, ...usageMessages];
+    const messages = [...manualMessages, ...usageMessages].sort((a, b) => b.createdAt - a.createdAt);
     const models = getModelBreakdown(profile, messages, configuredAntigravityModels, matchedStatusSignals);
     const manualMessageTokens = manualMessages.reduce((sum, message) => sum + message.totalTokens, 0);
     const messageTokens = messages.reduce((sum, message) => sum + message.totalTokens, 0);
@@ -921,13 +925,17 @@ function getRateLimitClock(
 ): ProviderResetClock | undefined {
   const rateLimitReset = usageFiles
     .flatMap((signal) => signal.rateLimits || [])
-    .filter((limit) => limit.resetsAt)
-    .sort((a, b) => resetPriority(a.label) - resetPriority(b.label) || (a.resetsAt || 0) - (b.resetsAt || 0))[0];
+    .filter((limit) => limit.usedPercent > 0 || limit.resetsAt)
+    .sort((a, b) =>
+      (b.observedAt || 0) - (a.observedAt || 0)
+      || resetPriority(a.label) - resetPriority(b.label)
+      || (b.resetsAt || 0) - (a.resetsAt || 0)
+    )[0];
 
-  if (rateLimitReset?.resetsAt) {
+  if (rateLimitReset) {
     return {
       label: `${titleCase(rateLimitReset.label)} limit`,
-      resetAt: rateLimitReset.resetsAt * 1000,
+      resetAt: rateLimitReset.resetsAt ? rateLimitReset.resetsAt * 1000 : 0,
       usedPercent: rateLimitReset.usedPercent
     };
   }
@@ -946,7 +954,7 @@ function getRateLimitClock(
 }
 
 function resetPriority(label: string): number {
-  return label.toLowerCase() === 'primary' ? 0 : 1;
+  return label.toLowerCase().includes('primary') ? 0 : 1;
 }
 
 function titleCase(value: string): string {
@@ -1067,6 +1075,7 @@ function getModelBreakdown(
       unknownTokenMessages: 0,
       quotaRemainingPercentage: signal.remainingPercentage,
       quotaResetAt: signal.resetAt,
+      recentMessages: [],
       source: 'Exact Antigravity quota from local User Status API; token totals are not exposed.'
     });
   }
@@ -1086,11 +1095,12 @@ function getModelBreakdown(
       percentUsed: 0,
       messages: 0,
       unknownTokenMessages: 0,
+      recentMessages: [],
       source: 'Available in Antigravity; exact token telemetry not found in accessible local metadata.'
     });
   }
 
-  for (const message of messages) {
+  for (const message of [...messages].sort((a, b) => b.createdAt - a.createdAt)) {
     const name = message.modelName || inferModelName(profile, message.note);
     const existing = byName.get(name) || {
       name,
@@ -1102,6 +1112,7 @@ function getModelBreakdown(
       percentUsed: 0,
       messages: 0,
       unknownTokenMessages: 0,
+      recentMessages: [],
       source: 'Usage log or manual message telemetry.'
     };
 
@@ -1111,6 +1122,9 @@ function getModelBreakdown(
     existing.creditsUsed += message.creditsUsed;
     existing.messages += 1;
     existing.unknownTokenMessages += message.tokensKnown ? 0 : 1;
+    existing.recentMessages = [message, ...existing.recentMessages]
+      .sort((a, b) => b.createdAt - a.createdAt)
+      .slice(0, 5);
     existing.percentUsed = existing.contextWindow === 0 ? 0 : Math.min(100, Math.round((existing.tokens / existing.contextWindow) * 100));
     existing.source = message.tokensKnown && message.modelName ? 'Exact model from usage log.' : existing.source;
     byName.set(name, existing);
@@ -1784,7 +1798,10 @@ function parseCodexSessionUsage(profile: AgentProfile, filePath: string, content
 
       latestTotal = tokenUsageFromCodexObject(totalUsage);
       latestContextWindow = objectNumber(info, ['model_context_window']) || latestContextWindow;
-      latestRateLimits = parseCodexRateLimits(rateLimits);
+      const parsedRateLimits = parseCodexRateLimits(rateLimits, Number.isFinite(createdAt) ? createdAt : modifiedAt + index);
+      if (parsedRateLimits.length > 0) {
+        latestRateLimits = parsedRateLimits;
+      }
 
       const last = tokenUsageFromCodexObject(lastUsage);
       latestContextTokens = last.totalTokens || latestContextTokens;
@@ -1953,12 +1970,15 @@ function tokenUsageFromCodexObject(value: unknown): Pick<MessageRecord, 'promptT
   };
 }
 
-function parseCodexRateLimits(value: unknown): RateLimitSnapshot[] {
+function parseCodexRateLimits(value: unknown, observedAt?: number): RateLimitSnapshot[] {
   if (!value || typeof value !== 'object') {
     return [];
   }
 
   const record = value as Record<string, unknown>;
+  const limitId = objectString(record, ['limit_id', 'limitId']);
+  const limitName = objectString(record, ['limit_name', 'limitName']);
+  const planType = objectString(record, ['plan_type', 'planType']);
   return ['primary', 'secondary']
     .flatMap((key) => {
       const row = record[key];
@@ -1971,10 +1991,11 @@ function parseCodexRateLimits(value: unknown): RateLimitSnapshot[] {
       const usedPercent = objectNumber(rowRecord, ['used_percent', 'usedPercent']);
 
       return [{
-        label: key,
+        label: [limitName || limitId || 'codex', key, planType].filter(Boolean).join(' '),
         usedPercent,
         windowMinutes: objectNumber(rowRecord, ['window_minutes', 'windowMinutes']) || undefined,
-        resetsAt: objectNumber(rowRecord, ['resets_at', 'resetsAt']) || undefined
+        resetsAt: objectNumber(rowRecord, ['resets_at', 'resetsAt']) || undefined,
+        observedAt
       }];
     });
 }
@@ -2495,11 +2516,15 @@ function estimateTokens(text: string): number {
 
 function renderDashboard(snapshots: AgentSnapshot[]): string {
   const activeSnapshots = snapshots.filter((agent) => agent.isActive);
-  const totalUsed = activeSnapshots.reduce((sum, agent) => sum + agent.usedTokens, 0);
+  const totalUsed = activeSnapshots.reduce((sum, agent) => sum + agent.contextPressureTokens, 0);
   const totalRemaining = activeSnapshots.reduce((sum, agent) => sum + agent.remainingTokens, 0);
   const totalCredits = activeSnapshots.reduce((sum, agent) => sum + agent.creditsUsed, 0);
   const updatedAt = new Date().toLocaleString();
   const messageDetails = getDashboardMessageDetails(snapshots);
+  const usedTokensHelp = `Sum of current context pressure for active agents. For Codex this comes from the newest token_count.last_token_usage event in ~/.codex/sessions, not the lifetime cumulative session total.`;
+  const remainingTokensHelp = `Sum of context window tokens left for active agents: context window minus current context pressure. This is separate from rate limits and provider quota.`;
+  const activeAgentsHelp = `Agents shown as active because this IDE detected a matching extension, terminal/manual session, provider status API row, usage log, or workspace estimate.`;
+  const creditsUsedHelp = `Credits reported by accessible provider metadata when available. Antigravity prompt/flow credits are exact from the local status API; Codex/OpenAI credits are only shown when exposed or configured, otherwise token-only accounting is used.`;
 
   return `<!doctype html>
 <html lang="en">
@@ -2595,6 +2620,26 @@ function renderDashboard(snapshots: AgentSnapshot[]): string {
       margin: 14px 0;
     }
 
+    .tabs {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin: 0 0 12px;
+    }
+
+    .tab-button[aria-selected="true"] {
+      background: color-mix(in srgb, var(--accent, #65d6ad), #2a3342 52%);
+      border-color: var(--accent, #65d6ad);
+    }
+
+    .tab-panel {
+      display: none;
+    }
+
+    .tab-panel.active {
+      display: block;
+    }
+
     .metric,
     .agent {
       background: var(--panel);
@@ -2606,6 +2651,7 @@ function renderDashboard(snapshots: AgentSnapshot[]): string {
       padding: 10px 12px;
       position: relative;
       overflow: hidden;
+      cursor: help;
     }
 
     .metric::before {
@@ -2633,6 +2679,11 @@ function renderDashboard(snapshots: AgentSnapshot[]): string {
       grid-template-columns: repeat(3, minmax(0, 1fr));
       gap: 10px;
       align-items: start;
+    }
+
+    .privacy-panel {
+      display: grid;
+      gap: 10px;
     }
 
     .agent {
@@ -2846,6 +2897,90 @@ function renderDashboard(snapshots: AgentSnapshot[]): string {
       min-width: 760px;
     }
 
+    .model-card {
+      display: grid;
+      gap: 6px;
+      min-width: 760px;
+    }
+
+    .model-card .model-row {
+      min-width: 0;
+    }
+
+    .model-messages {
+      display: grid;
+      gap: 5px;
+      padding-left: 10px;
+      border-left: 2px solid color-mix(in srgb, var(--accent, #65d6ad), var(--line) 36%);
+    }
+
+    .privacy-agent {
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      background: var(--panel);
+      overflow: hidden;
+    }
+
+    .privacy-head {
+      display: flex;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 10px 12px;
+      background: var(--panel-2);
+      border-bottom: 1px solid var(--line);
+    }
+
+    .risk-safe {
+      border-color: color-mix(in srgb, var(--green), var(--line) 48%);
+      background: color-mix(in srgb, var(--green), transparent 90%);
+    }
+
+    .risk-sensitive {
+      border-color: color-mix(in srgb, var(--yellow), var(--line) 32%);
+      background: color-mix(in srgb, var(--yellow), transparent 88%);
+    }
+
+    .risk-danger {
+      border-color: color-mix(in srgb, var(--red), var(--line) 22%);
+      background: color-mix(in srgb, var(--red), transparent 84%);
+      box-shadow: inset 3px 0 0 var(--red);
+    }
+
+    .risk-danger .pill-label,
+    .risk-danger .pill-value {
+      color: #ffd9dc;
+    }
+
+    .risk-sensitive .pill-label,
+    .risk-sensitive .pill-value {
+      color: #ffe7ad;
+    }
+
+    .risk-tag {
+      display: inline-flex;
+      align-items: center;
+      min-height: 18px;
+      padding: 0 6px;
+      border-radius: 999px;
+      font-size: 9px;
+      font-weight: 700;
+      text-transform: uppercase;
+      margin-right: 6px;
+      border: 1px solid currentColor;
+    }
+
+    .risk-tag.danger {
+      color: #ffb5bb;
+    }
+
+    .risk-tag.sensitive {
+      color: #ffe19a;
+    }
+
+    .risk-tag.safe {
+      color: #a8edc9;
+    }
+
     th,
     td {
       padding: 8px 10px;
@@ -2988,6 +3123,11 @@ function renderDashboard(snapshots: AgentSnapshot[]): string {
       .message-row {
         grid-template-columns: 1fr;
       }
+
+      .model-card,
+      .model-row {
+        min-width: 640px;
+      }
     }
   </style>
 </head>
@@ -3007,26 +3147,37 @@ function renderDashboard(snapshots: AgentSnapshot[]): string {
     </header>
 
     <section class="summary">
-      <div class="metric" style="--metric-accent: #65d6ad">
+      <div class="metric" style="--metric-accent: #65d6ad" title="${escapeHtml(usedTokensHelp)}" aria-label="${escapeHtml(usedTokensHelp)}">
         <div class="metric-label">Used tokens</div>
         <div class="metric-value">${formatTokenCount(totalUsed)}</div>
       </div>
-      <div class="metric" style="--metric-accent: #7aa8ff">
+      <div class="metric" style="--metric-accent: #7aa8ff" title="${escapeHtml(remainingTokensHelp)}" aria-label="${escapeHtml(remainingTokensHelp)}">
         <div class="metric-label">Remaining tokens</div>
         <div class="metric-value">${formatTokenCount(totalRemaining)}</div>
       </div>
-      <div class="metric" style="--metric-accent: #ff9f6e">
+      <div class="metric" style="--metric-accent: #ff9f6e" title="${escapeHtml(activeAgentsHelp)}" aria-label="${escapeHtml(activeAgentsHelp)}">
         <div class="metric-label">Active agents</div>
         <div class="metric-value">${activeSnapshots.length}</div>
       </div>
-      <div class="metric" style="--metric-accent: #c084fc">
+      <div class="metric" style="--metric-accent: #c084fc" title="${escapeHtml(creditsUsedHelp)}" aria-label="${escapeHtml(creditsUsedHelp)}">
         <div class="metric-label">Credits used</div>
         <div class="metric-value">${formatCreditCount(totalCredits)}</div>
       </div>
     </section>
 
-    <section class="agents">
-      ${snapshots.length === 0 ? '<div class="empty">No matching agent extensions, terminals, manual sessions, or usage logs detected in this IDE.</div>' : snapshots.map(renderAgent).join('')}
+    <nav class="tabs" aria-label="Dashboard views">
+      <button type="button" class="tab-button" style="--accent: #65d6ad" data-tab="usage" aria-selected="true">Usage</button>
+      <button type="button" class="tab-button" style="--accent: #7aa8ff" data-tab="privacy" aria-selected="false">Privacy telemetry</button>
+    </nav>
+
+    <section class="tab-panel active" data-tab-panel="usage">
+      <div class="agents">
+        ${snapshots.length === 0 ? '<div class="empty">No matching agent extensions, terminals, manual sessions, or usage logs detected in this IDE.</div>' : snapshots.map(renderAgent).join('')}
+      </div>
+    </section>
+
+    <section class="tab-panel" data-tab-panel="privacy">
+      ${renderPrivacyTelemetry(snapshots)}
     </section>
   </main>
   <div class="modal-backdrop" id="messageModal" role="dialog" aria-modal="true" aria-labelledby="messageModalTitle">
@@ -3070,6 +3221,22 @@ function renderDashboard(snapshots: AgentSnapshot[]): string {
         vscode.postMessage({ command: button.getAttribute('data-command') });
       });
     });
+    const activateTab = (tabName) => {
+      document.querySelectorAll('[data-tab]').forEach((button) => {
+        button.setAttribute('aria-selected', String(button.getAttribute('data-tab') === tabName));
+      });
+      document.querySelectorAll('[data-tab-panel]').forEach((panel) => {
+        panel.classList.toggle('active', panel.getAttribute('data-tab-panel') === tabName);
+      });
+      setSavedState({ activeTab: tabName });
+      markUserActive();
+    };
+    document.querySelectorAll('[data-tab]').forEach((button) => {
+      button.addEventListener('click', () => activateTab(button.getAttribute('data-tab')));
+    });
+    if (savedState.activeTab) {
+      activateTab(savedState.activeTab);
+    }
     const modal = document.getElementById('messageModal');
     const modalTitle = document.getElementById('messageModalTitle');
     const modalMeta = document.getElementById('messageModalMeta');
@@ -3282,16 +3449,43 @@ function renderModels(models: ModelBreakdown[]): string {
   return `
     <div class="model-list" aria-label="Model usage">
       ${models.map((model) => `
-        <div class="model-row">
-          <div>
-            <div class="pill-label">${escapeHtml(model.source)}</div>
-            <div class="pill-value">${escapeHtml(model.name)}</div>
+        <div class="model-card">
+          <div class="model-row">
+            <div>
+              <div class="pill-label">${escapeHtml(model.source)}</div>
+              <div class="pill-value">${escapeHtml(model.name)}</div>
+            </div>
+            <div class="pill-value">${model.quotaRemainingPercentage !== undefined ? `${Math.round(100 - model.quotaRemainingPercentage)}% quota used` : `${formatTokenCount(model.tokens)} used`}</div>
+            <div class="pill-value">${model.quotaRemainingPercentage !== undefined ? `${Math.round(model.quotaRemainingPercentage)}% left` : `${formatTokenCount(model.promptTokens)} in`}</div>
+            <div class="pill-value">${model.quotaResetAt ? `reset ${escapeHtml(formatResetCountdown(Date.parse(model.quotaResetAt)))}` : `${formatTokenCount(model.responseTokens)} out`}</div>
+            <div class="pill-value">${model.messages} queries${model.unknownTokenMessages > 0 ? `, ${model.unknownTokenMessages} unknown` : ''}</div>
+            <div class="pill-value">${formatModelUsageScope(model)}</div>
           </div>
-          <div class="pill-value">${model.quotaRemainingPercentage !== undefined ? `${Math.round(100 - model.quotaRemainingPercentage)}% quota used` : `${formatTokenCount(model.tokens)} used`}</div>
-          <div class="pill-value">${model.quotaRemainingPercentage !== undefined ? `${Math.round(model.quotaRemainingPercentage)}% left` : `${formatTokenCount(model.promptTokens)} in`}</div>
-          <div class="pill-value">${model.quotaResetAt ? `reset ${escapeHtml(formatResetCountdown(Date.parse(model.quotaResetAt)))}` : `${formatTokenCount(model.responseTokens)} out`}</div>
-          <div class="pill-value">${model.messages} queries${model.unknownTokenMessages > 0 ? `, ${model.unknownTokenMessages} unknown` : ''}</div>
-          <div class="pill-value">${formatModelUsageScope(model)}</div>
+          ${renderModelRecentMessages(model)}
+        </div>
+      `).join('')}
+    </div>
+  `;
+}
+
+function renderModelRecentMessages(model: ModelBreakdown): string {
+  if (model.recentMessages.length === 0) {
+    return `
+      <div class="model-messages">
+        <div class="pill-value">No recent message-level token records exposed for this model.</div>
+      </div>
+    `;
+  }
+
+  return `
+    <div class="model-messages" aria-label="Recent model interactions">
+      ${model.recentMessages.map((message) => `
+        <div class="message-row clickable" role="button" tabindex="0" data-message-id="${escapeHtml(message.id)}" title="Open message details">
+          <div>
+            <div class="pill-label">${escapeHtml(new Date(message.createdAt).toLocaleTimeString())}</div>
+            <div class="pill-value">${escapeHtml(message.note)}</div>
+          </div>
+          <div class="pill-value">${message.tokensKnown ? `${formatTokenCount(message.promptTokens)} in + ${formatTokenCount(message.responseTokens)} out · ${formatTokenCount(message.totalTokens)} total` : 'tokens not exposed'}</div>
         </div>
       `).join('')}
     </div>
@@ -3328,6 +3522,135 @@ function renderDiagnostics(diagnostics: SourceDiagnostic[]): string {
       `).join('')}
     </div>
   `;
+}
+
+function renderPrivacyTelemetry(snapshots: AgentSnapshot[]): string {
+  if (snapshots.length === 0) {
+    return '<div class="empty">No agent telemetry sources are currently detected.</div>';
+  }
+
+  return `
+    <div class="privacy-panel" aria-label="Privacy telemetry">
+      <div class="explain risk-danger"><span class="risk-tag danger">Keep local</span>Red rows are private/sensitive or could represent data leaving the computer through provider apps. Agent Inspector itself reads local IDE-visible metadata and does not upload dashboard contents, but provider extensions and agent apps may send prompts, file snippets, tool output, logs, or secrets to their own services; that remote transfer is not fully observable from this extension.</div>
+      <div class="explain risk-sensitive"><span class="risk-tag sensitive">Sensitive</span>Yellow rows are local data that may contain source code, file paths, prompts, terminal names, workspace structure, credentials, API keys, tokens, environment values, customer data, or proprietary text. These should not leave the computer unless you explicitly trust the provider and the active model/session.</div>
+      ${snapshots.map((agent) => renderAgentPrivacyTelemetry(agent)).join('')}
+    </div>
+  `;
+}
+
+function renderAgentPrivacyTelemetry(agent: AgentSnapshot): string {
+  const filesRead = agent.details
+    .filter((detail) => detail.label.includes(path.sep) || detail.note.toLowerCase().includes('document') || detail.note.toLowerCase().includes('file'))
+    .slice(0, 10);
+  const logsRead = agent.diagnostics
+    .filter((diagnostic) => diagnostic.label.toLowerCase().includes('log') || diagnostic.note.toLowerCase().includes('usage') || diagnostic.note.toLowerCase().includes('session'))
+    .slice(0, 10);
+  const recentMessages = agent.messages.slice(0, 6);
+  const networkLabel = agent.permissions.networkAccess
+    ? 'Local status request used; Agent Inspector does not send model prompts off-device.'
+    : 'No network request used by Agent Inspector for this agent.';
+  const providerTransferLabel = agent.permissions.privateProviderTelemetry
+    ? 'Provider private telemetry is available locally, but remote provider transfer is not observable by this extension.'
+    : 'Provider/private model telemetry not exposed to this extension.';
+  const outgoingRisk: PrivacyRisk = agent.permissions.networkAccess || agent.permissions.privateProviderTelemetry ? 'danger' : 'safe';
+  const localSourceRisk: PrivacyRisk = filesRead.length > 0 || recentMessages.length > 0 ? 'sensitive' : 'safe';
+
+  return `
+    <section class="privacy-agent" style="--accent: ${agent.accent}">
+      <div class="privacy-head">
+        <div>
+          <div class="agent-name">${escapeHtml(agent.name)}</div>
+          <div class="subtle">${escapeHtml(agent.source)} signal · ${agent.isInstalled ? 'extension detected' : 'extension not detected'}</div>
+        </div>
+        <div class="badge">${agent.isActive ? 'active' : 'idle'}</div>
+      </div>
+      <div class="privacy-grid">
+        <div class="pill ${riskClass(agent.permissions.documentTextRead ? 'sensitive' : 'safe')}">
+          <div class="pill-label">Workspace/files</div>
+          <div class="pill-value">${riskTag(agent.permissions.documentTextRead ? 'sensitive' : 'safe')}${agent.permissions.workspaceRead ? 'Workspace access available.' : 'Workspace access not used.'} ${agent.permissions.documentTextRead ? 'Open document text may include source code, private notes, file paths, customer data, or secrets and should stay local.' : 'Open document text estimates are disabled.'}</div>
+        </div>
+        <div class="pill ${riskClass(agent.permissions.terminalNamesRead ? 'sensitive' : 'safe')}">
+          <div class="pill-label">Terminal names</div>
+          <div class="pill-value">${riskTag(agent.permissions.terminalNamesRead ? 'sensitive' : 'safe')}${agent.permissions.terminalNamesRead ? 'Terminal names are scanned for agent keywords; terminal contents are not read. Names can still reveal project, branch, client, repo, or task details.' : 'Terminal names not read.'}</div>
+        </div>
+        <div class="pill ${riskClass(outgoingRisk)}">
+          <div class="pill-label">Data left device</div>
+          <div class="pill-value">${riskTag(outgoingRisk)}${escapeHtml(networkLabel)} Provider agents may separately send prompts, selected files, tool output, and conversation text to remote model services.</div>
+        </div>
+        <div class="pill ${riskClass(outgoingRisk)}">
+          <div class="pill-label">Provider telemetry</div>
+          <div class="pill-value">${riskTag(outgoingRisk)}${escapeHtml(providerTransferLabel)}</div>
+        </div>
+        <div class="pill ${riskClass(agent.permissions.persistentStorage ? 'sensitive' : 'safe')}">
+          <div class="pill-label">Persistent storage</div>
+          <div class="pill-value">${riskTag(agent.permissions.persistentStorage ? 'sensitive' : 'safe')}${agent.permissions.persistentStorage ? 'Reset markers and in-memory/manual counters may be kept by the extension session. Do not store secrets in manual notes.' : 'No persistent storage reported.'}</div>
+        </div>
+        <div class="pill ${riskClass(localSourceRisk)}">
+          <div class="pill-label">Collected summary</div>
+          <div class="pill-value">${riskTag(localSourceRisk)}${formatTokenCount(agent.contextPressureTokens)} context pressure, ${agent.messages.length} message record(s), ${agent.models.length} model row(s). Message text may include private prompts and responses.</div>
+        </div>
+      </div>
+      ${renderPrivacyRows('Private information that should not leave this computer', sensitiveDataInventory(agent), 'danger')}
+      ${renderPrivacyRows('Files, folders, and local sources read', filesRead.map((detail) => [detail.label, detail.note, 'sensitive']))}
+      ${renderPrivacyRows('Usage logs and status sources', agent.diagnostics.map((diagnostic) => [diagnostic.label, `${diagnostic.status}: ${diagnostic.note}`, diagnostic.status === 'exact' ? 'sensitive' : 'safe']))}
+      ${renderPrivacyRows('Recent model interactions collected', recentMessages.map((message) => [
+        `${new Date(message.createdAt).toLocaleString()}${message.modelName ? ` · ${message.modelName}` : ''}`,
+        `${message.note} · ${message.tokensKnown ? `${formatTokenCount(message.promptTokens)} input + ${formatTokenCount(message.responseTokens)} output` : 'tokens not exposed'}`,
+        'danger'
+      ]))}
+      ${logsRead.length === 0 ? '<div class="explain">No local usage log/session file was found for this agent.</div>' : ''}
+    </section>
+  `;
+}
+
+function sensitiveDataInventory(agent: AgentSnapshot): Array<[string, string, PrivacyRisk]> {
+  const rows: Array<[string, string, PrivacyRisk]> = [
+    ['Prompts and responses', 'User questions, agent responses, chain/tool summaries, and message notes can contain proprietary code, business data, credentials, links, incident details, or customer information.', 'danger'],
+    ['Source code and open files', 'Open editor documents and workspace estimates may include private repositories, unreleased product logic, secrets in config files, API keys, tokens, certificates, or local paths.', agent.permissions.documentTextRead ? 'danger' : 'sensitive'],
+    ['Local usage/session logs', 'Codex, Antigravity, Gemini, Claude, and similar logs can contain prompts, model names, timestamps, token counts, quota state, and sometimes excerpts of conversations.', agent.diagnostics.length > 0 ? 'danger' : 'sensitive'],
+    ['Provider/model transfer', 'Any active provider extension or agent may send selected context, prompts, files, terminal/tool output, and telemetry to a remote model service. Agent Inspector cannot fully verify those remote payloads.', agent.permissions.privateProviderTelemetry || agent.permissions.networkAccess ? 'danger' : 'sensitive'],
+    ['Terminal/project metadata', 'Terminal names, workspace names, branch names, file paths, and task labels can reveal client names, internal projects, issue IDs, or security-sensitive workflows.', agent.permissions.terminalNamesRead ? 'danger' : 'sensitive']
+  ];
+
+  return rows;
+}
+
+function renderPrivacyRows(
+  title: string,
+  rows: Array<[string, string, PrivacyRisk?]>,
+  defaultRisk: PrivacyRisk = 'safe'
+): string {
+  if (rows.length === 0) {
+    return `
+      <div class="message-list">
+        <div class="pill ${riskClass(defaultRisk)}">
+          <div class="pill-label">${escapeHtml(title)}</div>
+          <div class="pill-value">${riskTag(defaultRisk)}Nothing exposed or collected for this category.</div>
+        </div>
+      </div>
+    `;
+  }
+
+  return `
+    <div class="message-list" aria-label="${escapeHtml(title)}">
+      <div class="pill-label">${escapeHtml(title)}</div>
+      ${rows.map(([label, value, risk]) => `
+        <div class="message-row ${riskClass(risk || defaultRisk)}">
+          <div class="pill-value">${riskTag(risk || defaultRisk)}${escapeHtml(label)}</div>
+          <div class="pill-value">${escapeHtml(value)}</div>
+        </div>
+      `).join('')}
+    </div>
+  `;
+}
+
+function riskClass(risk: PrivacyRisk): string {
+  return `risk-${risk}`;
+}
+
+function riskTag(risk: PrivacyRisk): string {
+  const label = risk === 'danger' ? 'private' : risk === 'sensitive' ? 'sensitive' : 'local';
+  return `<span class="risk-tag ${risk}">${label}</span>`;
 }
 
 function formatModelUsageScope(model: ModelBreakdown): string {

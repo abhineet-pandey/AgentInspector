@@ -1,0 +1,3522 @@
+import * as fs from 'fs';
+import * as http from 'http';
+import * as https from 'https';
+import * as os from 'os';
+import * as path from 'path';
+import { exec } from 'child_process';
+import { promisify } from 'util';
+import * as vscode from 'vscode';
+
+const execAsync = promisify(exec);
+
+type AgentSource = 'terminal' | 'manual' | 'editor' | 'profile' | 'usage-file' | 'extension' | 'status-api';
+
+interface AgentProfile {
+  id: string;
+  name: string;
+  modelHint: string;
+  contextWindow: number;
+  keywords: string[];
+  extensionKeywords: string[];
+  accent: string;
+  explanation: string;
+}
+
+interface AgentSnapshot {
+  id: string;
+  name: string;
+  source: AgentSource;
+  modelHint: string;
+  accent: string;
+  isActive: boolean;
+  isInstalled: boolean;
+  installedExtensions: string[];
+  explanation: string;
+  usedTokens: number;
+  observedTokens: number;
+  messageTokens: number;
+  creditsUsed: number;
+  remainingTokens: number;
+  contextWindow: number;
+  percentUsed: number;
+  contextPressureTokens: number;
+  contextUsedPercent: number;
+  quotaRemainingPercentage?: number;
+  quotaUsedPercentage?: number;
+  quotaResetAt?: string;
+  rateLimitLabel?: string;
+  rateLimitUsedPercent?: number;
+  rateLimitResetAt?: number;
+  resetAt?: number;
+  permissions: PermissionSnapshot;
+  messages: MessageRecord[];
+  models: ModelBreakdown[];
+  diagnostics: SourceDiagnostic[];
+  details: AgentDetail[];
+  lastUpdated: string;
+}
+
+interface UsageFileConfig {
+  agentId: string;
+  filePath: string;
+  format?: 'auto' | 'json' | 'jsonl' | 'text';
+}
+
+interface ConfiguredModel {
+  agentId: string;
+  name: string;
+  contextWindow?: number;
+}
+
+interface ExtensionSignal {
+  agentId: string;
+  extensionId: string;
+  displayName: string;
+}
+
+interface UsageFileSignal {
+  agentId: string;
+  filePath: string;
+  tokens: number;
+  promptTokens: number;
+  responseTokens: number;
+  creditsUsed: number;
+  messages: MessageRecord[];
+  note: string;
+  readAt: number;
+  contextWindow?: number;
+  contextTokens?: number;
+  rateLimits?: RateLimitSnapshot[];
+}
+
+interface RateLimitSnapshot {
+  label: string;
+  usedPercent: number;
+  windowMinutes?: number;
+  resetsAt?: number;
+}
+
+interface ProviderResetClock {
+  label: string;
+  resetAt: number;
+  usedPercent?: number;
+}
+
+interface AntigravityStatusSignal {
+  agentId: string;
+  modelId: string;
+  label: string;
+  remainingPercentage: number;
+  resetAt?: string;
+  promptCredits?: CreditPool;
+  flowCredits?: CreditPool;
+  userEmail?: string;
+  userTier?: string;
+  readAt: number;
+}
+
+interface CreditPool {
+  available: number;
+  monthly: number;
+}
+
+interface AntigravityServerInfo {
+  port: number;
+  csrfToken: string;
+  protocol: 'https' | 'http';
+}
+
+interface AntigravityUserStatusResponse {
+  userStatus?: {
+    name?: string;
+    email?: string;
+    userTier?: {
+      name?: string;
+      id?: string;
+    };
+    planStatus?: {
+      availablePromptCredits?: number;
+      availableFlowCredits?: number;
+      planInfo?: {
+        monthlyPromptCredits?: number;
+        monthlyFlowCredits?: number;
+        planName?: string;
+        teamsTier?: string;
+      };
+    };
+    cascadeModelConfigData?: {
+      clientModelConfigs?: Array<{
+        label?: string;
+        modelOrAlias?: {
+          model?: string;
+        };
+        quotaInfo?: {
+          remainingFraction?: number;
+          resetTime?: string;
+        };
+      }>;
+    };
+  };
+}
+
+interface SourceDiagnostic {
+  label: string;
+  status: 'exact' | 'available' | 'missing';
+  note: string;
+}
+
+interface AgentDetail {
+  label: string;
+  tokens: number;
+  note: string;
+}
+
+interface MessageRecord {
+  id: string;
+  agentId: string;
+  promptTokens: number;
+  responseTokens: number;
+  totalTokens: number;
+  creditsUsed: number;
+  note: string;
+  content?: string;
+  userQuestion?: string;
+  agentThinking?: string;
+  agentResponse?: string;
+  modelName?: string;
+  tokensKnown: boolean;
+  createdAt: number;
+}
+
+interface ModelBreakdown {
+  name: string;
+  tokens: number;
+  promptTokens: number;
+  responseTokens: number;
+  creditsUsed: number;
+  contextWindow: number;
+  percentUsed: number;
+  messages: number;
+  unknownTokenMessages: number;
+  quotaRemainingPercentage?: number;
+  quotaResetAt?: string;
+  source: string;
+}
+
+interface PermissionSnapshot {
+  workspaceRead: boolean;
+  documentTextRead: boolean;
+  terminalNamesRead: boolean;
+  networkAccess: boolean;
+  persistentStorage: boolean;
+  privateProviderTelemetry: boolean;
+}
+
+const manualSessions = new Map<string, { name: string; createdAt: number }>();
+const resetMarkers = new Map<string, number>();
+const messageRecords: MessageRecord[] = [];
+let lastAntigravityStatusSignals: AntigravityStatusSignal[] = [];
+let lastAntigravityStatusDiagnostic: SourceDiagnostic | undefined;
+
+const AGENT_PROFILES: AgentProfile[] = [
+  {
+    id: 'claude',
+    name: 'Claude',
+    modelHint: 'Claude agent / Claude Code',
+    contextWindow: 200000,
+    keywords: ['claude', 'anthropic'],
+    extensionKeywords: ['claude', 'anthropic'],
+    accent: '#ff9f6e',
+    explanation: 'Tracks Claude-like terminal or manual sessions, then estimates visible workspace context against a 200k token window.'
+  },
+  {
+    id: 'codex',
+    name: 'Codex',
+    modelHint: 'OpenAI Codex / ChatGPT agent',
+    contextWindow: 128000,
+    keywords: ['codex', 'openai', 'chatgpt', 'gpt-5'],
+    extensionKeywords: ['codex', 'openai.chatgpt', 'chatgpt', 'openai'],
+    accent: '#65d6ad',
+    explanation: 'Tracks Codex/OpenAI agent sessions and estimates consumed context from open editor documents plus session activity.'
+  },
+  {
+    id: 'gemini',
+    name: 'Gemini',
+    modelHint: 'Gemini CLI / coding agent',
+    contextWindow: 1000000,
+    keywords: ['gemini', 'google'],
+    extensionKeywords: ['gemini', 'google', 'cloudcode', 'cloud code'],
+    accent: '#7aa8ff',
+    explanation: 'Tracks Gemini-like sessions with a large-context profile so long files show a more realistic remaining budget.'
+  },
+  {
+    id: 'gpt-oss',
+    name: 'GPT-OSS',
+    modelHint: 'Local/open model agent',
+    contextWindow: 128000,
+    keywords: ['gpt-oss', 'gpt oss', 'oss', 'llama', 'qwen', 'mistral', 'ollama'],
+    extensionKeywords: ['gpt-oss', 'gpt oss', 'ollama', 'llama', 'qwen', 'mistral'],
+    accent: '#c084fc',
+    explanation: 'Tracks local or open-weight agent terminals and uses the configured token estimator for consumed context.'
+  },
+  {
+    id: 'copilot',
+    name: 'Copilot',
+    modelHint: 'GitHub Copilot chat/agent',
+    contextWindow: 128000,
+    keywords: ['copilot', 'github copilot'],
+    extensionKeywords: ['copilot', 'github.copilot'],
+    accent: '#8bd450',
+    explanation: 'Shows Copilot-related sessions when detectable. Copilot private usage is not exposed, so values are editor-context estimates.'
+  },
+  {
+    id: 'cursor',
+    name: 'Cursor',
+    modelHint: 'Cursor-style coding agent',
+    contextWindow: 128000,
+    keywords: ['cursor'],
+    extensionKeywords: ['cursor'],
+    accent: '#4dd0e1',
+    explanation: 'Tracks Cursor-named sessions in compatible editors and explains consumption from the files currently in editor memory.'
+  },
+  {
+    id: 'aider',
+    name: 'Aider',
+    modelHint: 'Aider terminal agent',
+    contextWindow: 128000,
+    keywords: ['aider'],
+    extensionKeywords: ['aider'],
+    accent: '#ffd166',
+    explanation: 'Tracks Aider terminal sessions and combines open-file context with a lightweight runtime estimate for manual sessions.'
+  },
+  {
+    id: 'antigravity',
+    name: 'Antigravity',
+    modelHint: 'Antigravity or similar app',
+    contextWindow: 128000,
+    keywords: ['antigravity'],
+    extensionKeywords: ['antigravity', 'google'],
+    accent: '#f472b6',
+    explanation: 'Tracks Antigravity-named sessions when present. If its extension does not expose token telemetry, usage remains estimated.'
+  }
+];
+
+let statusBar: vscode.StatusBarItem;
+let dashboard: vscode.WebviewPanel | undefined;
+let refreshTimer: NodeJS.Timeout | undefined;
+let dashboardModalOpen = false;
+let dashboardUserActiveUntil = 0;
+
+export function activate(context: vscode.ExtensionContext): void {
+  statusBar = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 98);
+  statusBar.command = 'agentInspector.showDashboard';
+  context.subscriptions.push(statusBar);
+
+  context.subscriptions.push(
+    vscode.commands.registerCommand('agentInspector.showDashboard', () => showDashboard(context)),
+    vscode.commands.registerCommand('agentInspector.refresh', () => void refreshDashboard()),
+    vscode.commands.registerCommand('agentInspector.startSession', () => startManualSession()),
+    vscode.commands.registerCommand('agentInspector.stopSession', () => stopManualSession()),
+    vscode.commands.registerCommand('agentInspector.recordMessage', () => recordMessageUsage()),
+    vscode.commands.registerCommand('agentInspector.resetUsage', () => resetUsageCounters()),
+    vscode.window.onDidChangeActiveTextEditor(() => void refreshDashboard()),
+    vscode.workspace.onDidChangeTextDocument(() => void refreshDashboard()),
+    vscode.window.onDidOpenTerminal(() => void refreshDashboard()),
+    vscode.window.onDidCloseTerminal(() => void refreshDashboard()),
+    vscode.workspace.onDidChangeConfiguration((event) => {
+      if (event.affectsConfiguration('agentInspector')) {
+        configureAutoRefresh(context);
+        void refreshDashboard();
+      }
+    })
+  );
+
+  configureAutoRefresh(context);
+  void refreshDashboard();
+}
+
+export function deactivate(): void {
+  if (refreshTimer) {
+    clearInterval(refreshTimer);
+    refreshTimer = undefined;
+  }
+
+  statusBar.dispose();
+}
+
+async function startManualSession(): Promise<void> {
+  const name = await vscode.window.showInputBox({
+    title: 'Start Agent Session',
+    prompt: 'Name this agent session',
+    value: `Agent ${manualSessions.size + 1}`,
+    ignoreFocusOut: true
+  });
+
+  if (!name) {
+    return;
+  }
+
+  const id = `manual:${Date.now()}:${name}`;
+  manualSessions.set(id, { name, createdAt: Date.now() });
+  vscode.window.showInformationMessage(`Agent Inspector started tracking "${name}".`);
+  void refreshDashboard();
+}
+
+async function stopManualSession(): Promise<void> {
+  if (manualSessions.size === 0) {
+    vscode.window.showInformationMessage('Agent Inspector has no manual sessions to stop.');
+    return;
+  }
+
+  const picks = [...manualSessions.entries()].map(([id, session]) => ({
+    label: session.name,
+    description: new Date(session.createdAt).toLocaleTimeString(),
+    id
+  }));
+
+  const picked = await vscode.window.showQuickPick(picks, {
+    title: 'Stop Agent Session',
+    placeHolder: 'Choose the session to stop'
+  });
+
+  if (!picked) {
+    return;
+  }
+
+  manualSessions.delete(picked.id);
+  void refreshDashboard();
+}
+
+async function recordMessageUsage(): Promise<void> {
+  const agent = await vscode.window.showQuickPick(
+    AGENT_PROFILES.map((profile) => ({
+      label: profile.name,
+      description: profile.modelHint,
+      id: profile.id
+    })),
+    {
+      title: 'Record Message Tokens',
+      placeHolder: 'Choose the agent this message belongs to'
+    }
+  );
+
+  if (!agent) {
+    return;
+  }
+
+  const promptText = await vscode.window.showInputBox({
+    title: `Record ${agent.label} Message`,
+    prompt: 'Prompt/input tokens used by this message',
+    value: '0',
+    validateInput: validateTokenInput,
+    ignoreFocusOut: true
+  });
+
+  if (promptText === undefined) {
+    return;
+  }
+
+  const responseText = await vscode.window.showInputBox({
+    title: `Record ${agent.label} Message`,
+    prompt: 'Response/output tokens used by this message',
+    value: '0',
+    validateInput: validateTokenInput,
+    ignoreFocusOut: true
+  });
+
+  if (responseText === undefined) {
+    return;
+  }
+
+  const note = await vscode.window.showInputBox({
+    title: `Record ${agent.label} Message`,
+    prompt: 'Optional note, like task name or message id',
+    value: 'Manual message entry',
+    ignoreFocusOut: true
+  });
+
+  const promptTokens = Number(promptText);
+  const responseTokens = Number(responseText);
+  const totalTokens = promptTokens + responseTokens;
+  const creditsUsed = estimateCredits(totalTokens);
+
+  messageRecords.unshift({
+    id: `message:${Date.now()}:${agent.id}`,
+    agentId: agent.id,
+    promptTokens,
+    responseTokens,
+    totalTokens,
+    creditsUsed,
+    note: note || 'Manual message entry',
+    tokensKnown: true,
+    createdAt: Date.now()
+  });
+
+  vscode.window.showInformationMessage(`Recorded ${formatTokenCount(totalTokens)} tokens for ${agent.label}.`);
+  void refreshDashboard();
+}
+
+async function resetUsageCounters(): Promise<void> {
+  const options = [
+    { label: 'All agents', id: 'all' },
+    ...AGENT_PROFILES.map((profile) => ({ label: profile.name, id: profile.id }))
+  ];
+
+  const picked = await vscode.window.showQuickPick(options, {
+    title: 'Reset Token Counters',
+    placeHolder: 'Choose what to reset'
+  });
+
+  if (!picked) {
+    return;
+  }
+
+  const resetAt = Date.now();
+
+  if (picked.id === 'all') {
+    for (const profile of AGENT_PROFILES) {
+      resetMarkers.set(profile.id, resetAt);
+    }
+    messageRecords.splice(0, messageRecords.length);
+  } else {
+    resetMarkers.set(picked.id, resetAt);
+    for (let index = messageRecords.length - 1; index >= 0; index -= 1) {
+      if (messageRecords[index].agentId === picked.id) {
+        messageRecords.splice(index, 1);
+      }
+    }
+  }
+
+  vscode.window.showInformationMessage(`Reset Agent Inspector counters for ${picked.label}.`);
+  void refreshDashboard();
+}
+
+function validateTokenInput(value: string): string | undefined {
+  const numericValue = Number(value);
+
+  if (!Number.isInteger(numericValue) || numericValue < 0) {
+    return 'Enter a non-negative whole number.';
+  }
+
+  return undefined;
+}
+
+function configureAutoRefresh(context: vscode.ExtensionContext): void {
+  if (refreshTimer) {
+    clearInterval(refreshTimer);
+    refreshTimer = undefined;
+  }
+
+  const config = vscode.workspace.getConfiguration('agentInspector');
+  const seconds = config.get<number>('autoRefreshSeconds', 5);
+
+  if (seconds <= 0) {
+    return;
+  }
+
+  refreshTimer = setInterval(() => void refreshDashboard(), seconds * 1000);
+  context.subscriptions.push({
+    dispose: () => {
+      if (refreshTimer) {
+        clearInterval(refreshTimer);
+        refreshTimer = undefined;
+      }
+    }
+  });
+}
+
+function showDashboard(context: vscode.ExtensionContext): void {
+  if (dashboard) {
+    dashboard.reveal(vscode.ViewColumn.One);
+  } else {
+    dashboard = vscode.window.createWebviewPanel(
+      'agentInspector.dashboard',
+      'Agent Inspector',
+      vscode.ViewColumn.One,
+      {
+        enableScripts: true,
+        retainContextWhenHidden: true,
+        localResourceRoots: [context.extensionUri]
+      }
+    );
+
+    dashboard.onDidDispose(() => {
+      dashboard = undefined;
+      dashboardModalOpen = false;
+      dashboardUserActiveUntil = 0;
+    });
+
+    dashboard.webview.onDidReceiveMessage((message: { command?: string }) => {
+      if (message.command === 'refresh') {
+        dashboardModalOpen = false;
+        dashboardUserActiveUntil = 0;
+        void refreshDashboard(true);
+      }
+
+      if (message.command === 'modalOpen') {
+        dashboardModalOpen = true;
+      }
+
+      if (message.command === 'modalClosed') {
+        dashboardModalOpen = false;
+        dashboardUserActiveUntil = Date.now() + 12000;
+      }
+
+      if (message.command === 'userActive') {
+        dashboardUserActiveUntil = Date.now() + 20000;
+      }
+
+      if (message.command === 'recordMessage') {
+        void recordMessageUsage();
+      }
+
+      if (message.command === 'resetUsage') {
+        void resetUsageCounters();
+      }
+    });
+  }
+
+  void refreshDashboard(true);
+}
+
+async function refreshDashboard(forceWebview = false): Promise<void> {
+  await refreshAntigravityStatusSignals();
+  const snapshots = getAgentSnapshots();
+  updateStatusBar(snapshots);
+  const userIsReading = dashboardModalOpen || Date.now() < dashboardUserActiveUntil;
+
+  if (dashboard && (forceWebview || !userIsReading)) {
+    dashboard.webview.html = renderDashboard(snapshots);
+  }
+}
+
+function updateStatusBar(snapshots: AgentSnapshot[]): void {
+  const activeSnapshots = snapshots.filter((agent) => agent.isActive);
+
+  if (activeSnapshots.length === 0) {
+    statusBar.hide();
+    return;
+  }
+
+  const totalUsed = activeSnapshots.reduce((sum, agent) => sum + agent.contextPressureTokens, 0);
+  const totalRemaining = activeSnapshots.reduce((sum, agent) => sum + agent.remainingTokens, 0);
+  const remainingPercent = Math.round((totalRemaining / Math.max(1, totalUsed + totalRemaining)) * 100);
+  statusBar.text = `$(symbol-field) ${batteryGlyph(remainingPercent)} ${remainingPercent}% context`;
+  statusBar.tooltip = [
+    `Agent Inspector context battery: ${remainingPercent}% context left`,
+    ...activeSnapshots.map((agent) => {
+      const context = `${agent.name}: ${agent.contextUsedPercent}% context used, ${formatTokenCount(agent.remainingTokens)} left`;
+      const rate = agent.rateLimitUsedPercent !== undefined
+        ? `${Math.round(agent.rateLimitUsedPercent)}% ${agent.rateLimitLabel || 'rate limit'} used${agent.rateLimitResetAt ? `, resets ${formatResetCountdown(agent.rateLimitResetAt)}` : ''}`
+        : 'rate limit not exposed';
+      const quota = agent.quotaRemainingPercentage !== undefined
+        ? `${Math.round(agent.quotaRemainingPercentage)}% quota left${agent.quotaResetAt ? `, quota reset ${formatResetTime(agent.quotaResetAt)}` : ''}`
+        : 'quota not exposed';
+      return `${context}; ${rate}; ${quota}`;
+    })
+  ].join('\n');
+  statusBar.show();
+}
+
+function batteryGlyph(remainingPercent: number): string {
+  if (remainingPercent >= 80) {
+    return '[█████]';
+  }
+
+  if (remainingPercent >= 60) {
+    return '[████ ]';
+  }
+
+  if (remainingPercent >= 40) {
+    return '[███  ]';
+  }
+
+  if (remainingPercent >= 20) {
+    return '[██   ]';
+  }
+
+  if (remainingPercent > 0) {
+    return '[█    ]';
+  }
+
+  return '[     ]';
+}
+
+function getAgentSnapshots(): AgentSnapshot[] {
+  const config = vscode.workspace.getConfiguration('agentInspector');
+  const includeOpenDocuments = config.get<boolean>('includeOpenDocuments', true);
+  const showUninstalledAgents = config.get<boolean>('showUninstalledAgents', false);
+  const showWorkspaceEstimateForInstalledAgents = config.get<boolean>('showWorkspaceEstimateForInstalledAgents', true);
+
+  const details = includeOpenDocuments ? getOpenDocumentDetails() : [];
+  const sharedTokens = details.reduce((sum, detail) => sum + detail.tokens, 0);
+  const terminalAgents = getTerminalAgents();
+  const manualAgents = getManualAgents();
+  const usageFileSignals = getUsageFileSignals();
+  const extensionSignals = getExtensionSignals();
+  const statusSignals = lastAntigravityStatusSignals;
+  const hasAntigravityHost = extensionSignals.some((signal) => signal.agentId === 'antigravity');
+  const permissions = getPermissionSnapshot(includeOpenDocuments, usageFileSignals.length > 0, statusSignals.length > 0);
+
+  return AGENT_PROFILES.flatMap((profile) => {
+    const matchedTerminals = terminalAgents.filter((agent) => profileMatches(profile, agent.name));
+    const matchedManual = manualAgents.filter((agent) => profileMatches(profile, agent.name));
+    const matchedUsageFiles = usageFileSignals.filter((signal) => signal.agentId === profile.id);
+    const matchedExtensions = extensionSignals.filter((signal) => signal.agentId === profile.id);
+    const matchedStatusSignals = statusSignals.filter((signal) => signal.agentId === profile.id);
+    const hasUsageFile = matchedUsageFiles.length > 0;
+    const hasStatusApi = matchedStatusSignals.length > 0;
+    const isInstalled = matchedExtensions.length > 0;
+    const configuredAntigravityModels = getConfiguredModels(profile);
+    const hasAntigravityModels = hasAntigravityHost && configuredAntigravityModels.length > 0;
+    const hasProviderSignal = matchedTerminals.length > 0 || matchedManual.length > 0 || hasUsageFile || hasStatusApi;
+    const shouldShow = showUninstalledAgents || isInstalled || hasProviderSignal || hasAntigravityModels;
+
+    if (!shouldShow) {
+      return [];
+    }
+
+    const hasWorkspaceEstimate = showWorkspaceEstimateForInstalledAgents && (isInstalled || hasProviderSignal || hasAntigravityModels) && sharedTokens > 0;
+    const source: AgentSource = matchedTerminals.length > 0 ? 'terminal' : matchedManual.length > 0 ? 'manual' : hasStatusApi ? 'status-api' : hasUsageFile ? 'usage-file' : isInstalled ? 'extension' : hasWorkspaceEstimate ? 'editor' : 'profile';
+    const sessionTokens = matchedManual.reduce((sum, agent) => sum + estimateManualSessionTokens(agent.id), 0);
+    const resetAt = resetMarkers.get(profile.id);
+    const manualMessages = getMessageRecords(profile.id, resetAt);
+    const usageMessages = getUsageFileMessages(matchedUsageFiles, resetAt);
+    const messages = [...manualMessages, ...usageMessages];
+    const models = getModelBreakdown(profile, messages, configuredAntigravityModels, matchedStatusSignals);
+    const manualMessageTokens = manualMessages.reduce((sum, message) => sum + message.totalTokens, 0);
+    const messageTokens = messages.reduce((sum, message) => sum + message.totalTokens, 0);
+    const fileTokens = matchedUsageFiles.reduce((sum, signal) => sum + signal.tokens, 0);
+    const fileCredits = matchedUsageFiles.reduce((sum, signal) => sum + signal.creditsUsed, 0);
+    const statusCreditsUsed = getStatusCreditsUsed(matchedStatusSignals);
+    const creditsUsed = manualMessages.reduce((sum, message) => sum + message.creditsUsed, 0) + fileCredits + statusCreditsUsed;
+    const statusQuota = summarizeStatusQuota(matchedStatusSignals);
+    const rateLimit = getRateLimitClock(matchedUsageFiles, statusQuota);
+    const hasExactTokenSource = fileTokens > 0 || manualMessageTokens > 0;
+    const workspaceEstimateTokens = hasWorkspaceEstimate && !hasExactTokenSource ? sharedTokens : 0;
+    const usageContextTokens = matchedUsageFiles.reduce((largest, signal) => Math.max(largest, signal.contextTokens || 0), 0);
+    const observedTokens = (usageContextTokens || workspaceEstimateTokens) + sessionTokens;
+    const usageContextWindow = matchedUsageFiles.reduce((largest, signal) => Math.max(largest, signal.contextWindow || 0), 0);
+    const contextWindow = usageContextWindow || profile.contextWindow;
+    const usedTokens = observedTokens + fileTokens + manualMessageTokens;
+    const contextPressureTokens = usageContextTokens || usedTokens;
+    const remainingTokens = Math.max(0, contextWindow - contextPressureTokens);
+    const contextUsedPercent = contextWindow === 0 ? 0 : Math.min(100, Math.round((contextPressureTokens / contextWindow) * 100));
+    const percentUsed = contextUsedPercent;
+    const isActive = hasProviderSignal || messageTokens > 0 || hasWorkspaceEstimate;
+
+    return [{
+      id: profile.id,
+      name: profile.name,
+      source,
+      modelHint: profile.modelHint,
+      accent: profile.accent,
+      isActive,
+      isInstalled,
+      installedExtensions: matchedExtensions.map((extension) => `${extension.displayName} (${extension.extensionId})`),
+      explanation: profile.explanation,
+      usedTokens,
+      observedTokens,
+      messageTokens,
+      creditsUsed,
+      remainingTokens,
+      contextWindow,
+      percentUsed,
+      contextPressureTokens,
+      contextUsedPercent,
+      quotaRemainingPercentage: statusQuota?.remainingPercentage,
+      quotaUsedPercentage: statusQuota?.usedPercentage,
+      quotaResetAt: statusQuota?.resetAt,
+      rateLimitLabel: rateLimit?.label,
+      rateLimitUsedPercent: rateLimit?.usedPercent,
+      rateLimitResetAt: rateLimit?.resetAt,
+      resetAt,
+      permissions,
+      messages,
+      models,
+      diagnostics: getSourceDiagnostics(profile, matchedUsageFiles, matchedExtensions, models, matchedStatusSignals),
+      details: getProfileDetails(details, matchedTerminals, matchedManual, matchedUsageFiles, matchedExtensions, matchedStatusSignals, messages, sessionTokens, isActive, hasProviderSignal),
+      lastUpdated: new Date().toLocaleTimeString()
+    }];
+  }).sort((a, b) => Number(b.isActive) - Number(a.isActive) || b.usedTokens - a.usedTokens || a.name.localeCompare(b.name));
+}
+
+function getTerminalAgents(): Array<Pick<AgentSnapshot, 'id' | 'name' | 'source'>> {
+  const config = vscode.workspace.getConfiguration('agentInspector');
+  const keywords = config.get<string[]>('agentTerminalKeywords', []);
+  const normalizedKeywords = keywords.map((keyword) => keyword.toLowerCase());
+
+  return vscode.window.terminals
+    .filter((terminal) => normalizedKeywords.some((keyword) => terminal.name.toLowerCase().includes(keyword)))
+    .map((terminal) => ({
+      id: `terminal:${terminal.name}`,
+      name: terminal.name,
+      source: 'terminal'
+    }));
+}
+
+function getManualAgents(): Array<Pick<AgentSnapshot, 'id' | 'name' | 'source'>> {
+  return [...manualSessions.entries()].map(([id, session]) => ({
+    id,
+    name: session.name,
+    source: 'manual'
+  }));
+}
+
+function profileMatches(profile: AgentProfile, value: string): boolean {
+  const normalizedValue = value.toLowerCase();
+  return profile.keywords.some((keyword) => normalizedValue.includes(keyword));
+}
+
+function extensionMatches(profile: AgentProfile, value: string): boolean {
+  const normalizedValue = value.toLowerCase();
+  return profile.extensionKeywords.some((keyword) => normalizedValue.includes(keyword));
+}
+
+function getExtensionSignals(): ExtensionSignal[] {
+  const signals: ExtensionSignal[] = [];
+
+  for (const extension of vscode.extensions.all) {
+    const packageJson = extension.packageJSON as {
+      name?: string;
+      displayName?: string;
+      publisher?: string;
+      description?: string;
+    };
+    const displayName = packageJson.displayName || packageJson.name || extension.id;
+    const haystack = [
+      extension.id,
+      packageJson.name || '',
+      packageJson.displayName || '',
+      packageJson.publisher || '',
+      packageJson.description || ''
+    ].join(' ');
+
+    for (const profile of AGENT_PROFILES) {
+      if (extensionMatches(profile, haystack)) {
+        signals.push({
+          agentId: profile.id,
+          extensionId: extension.id,
+          displayName
+        });
+      }
+    }
+  }
+
+  return signals;
+}
+
+function getProfileDetails(
+  documentDetails: AgentDetail[],
+  terminals: Array<Pick<AgentSnapshot, 'id' | 'name' | 'source'>>,
+  manualAgents: Array<Pick<AgentSnapshot, 'id' | 'name' | 'source'>>,
+  usageFiles: UsageFileSignal[],
+  extensions: ExtensionSignal[],
+  statusSignals: AntigravityStatusSignal[],
+  messages: MessageRecord[],
+  sessionTokens: number,
+  isActive: boolean,
+  hasProviderSignal: boolean
+): AgentDetail[] {
+  const sourceDetails: AgentDetail[] = [
+    ...terminals.map((terminal) => ({
+      label: terminal.name,
+      tokens: 0,
+      note: 'Detected matching terminal session.'
+    })),
+    ...manualAgents.map((agent) => ({
+      label: agent.name,
+      tokens: 0,
+      note: 'Manually tracked agent session.'
+    })),
+    ...usageFiles.map((signal) => ({
+      label: signal.filePath,
+      tokens: signal.tokens,
+      note: `${signal.note}${signal.contextTokens ? ` Current context pressure: ${formatTokenCount(signal.contextTokens)}.` : ''}${formatRateLimits(signal.rateLimits)} Last read ${new Date(signal.readAt).toLocaleTimeString()}.`
+    })),
+    ...extensions.map((extension) => ({
+      label: extension.displayName,
+      tokens: 0,
+      note: `Detected installed extension ${extension.extensionId}. This confirms presence, not private token telemetry.`
+    })),
+    ...statusSignals.map((signal) => ({
+      label: signal.label,
+      tokens: 0,
+      note: `Antigravity local status API reports ${Math.round(signal.remainingPercentage)}% quota remaining${signal.resetAt ? `; resets ${formatResetTime(signal.resetAt)}` : ''}.`
+    }))
+  ];
+
+  const statusCreditRows = getStatusCreditDetails(statusSignals);
+
+  if (statusCreditRows.length > 0) {
+    sourceDetails.push(...statusCreditRows);
+  }
+
+  if (isActive && !hasProviderSignal && documentDetails.length > 0) {
+    sourceDetails.push({
+      label: 'Workspace estimate mode',
+      tokens: documentDetails.reduce((sum, detail) => sum + detail.tokens, 0),
+      note: 'No provider token telemetry was found, so this card uses open editor context as the best available estimate.'
+    });
+  }
+
+  if (sessionTokens > 0) {
+    sourceDetails.push({
+      label: 'Session runtime estimate',
+      tokens: sessionTokens,
+      note: 'Manual session age converted into a light activity estimate.'
+    });
+  }
+
+  for (const message of messages.slice(0, 8)) {
+    sourceDetails.push({
+      label: message.note,
+      tokens: message.totalTokens,
+      note: `Manual message entry: ${formatTokenCount(message.promptTokens)} prompt + ${formatTokenCount(message.responseTokens)} response.`
+    });
+  }
+
+  if (!isActive && messages.length === 0) {
+    return [{
+      label: 'No matching session detected',
+      tokens: 0,
+      note: 'Open a matching terminal or start a manual session to begin tracking this agent.'
+    }];
+  }
+
+  return [...sourceDetails, ...documentDetails];
+}
+
+function getStatusCreditDetails(signals: AntigravityStatusSignal[]): AgentDetail[] {
+  const signal = signals.find((candidate) => candidate.promptCredits || candidate.flowCredits);
+
+  if (!signal) {
+    return [];
+  }
+
+  const rows: AgentDetail[] = [];
+
+  if (signal.promptCredits) {
+    rows.push({
+      label: 'Antigravity prompt credits',
+      tokens: signal.promptCredits.monthly - signal.promptCredits.available,
+      note: `${formatTokenCount(signal.promptCredits.available)} available of ${formatTokenCount(signal.promptCredits.monthly)} monthly prompt credits.`
+    });
+  }
+
+  if (signal.flowCredits) {
+    rows.push({
+      label: 'Antigravity flow credits',
+      tokens: signal.flowCredits.monthly - signal.flowCredits.available,
+      note: `${formatTokenCount(signal.flowCredits.available)} available of ${formatTokenCount(signal.flowCredits.monthly)} monthly flow credits.`
+    });
+  }
+
+  return rows;
+}
+
+function getRateLimitClock(
+  usageFiles: UsageFileSignal[],
+  statusQuota?: { remainingPercentage: number; usedPercentage: number; resetAt?: string }
+): ProviderResetClock | undefined {
+  const rateLimitReset = usageFiles
+    .flatMap((signal) => signal.rateLimits || [])
+    .filter((limit) => limit.resetsAt)
+    .sort((a, b) => resetPriority(a.label) - resetPriority(b.label) || (a.resetsAt || 0) - (b.resetsAt || 0))[0];
+
+  if (rateLimitReset?.resetsAt) {
+    return {
+      label: `${titleCase(rateLimitReset.label)} limit`,
+      resetAt: rateLimitReset.resetsAt * 1000,
+      usedPercent: rateLimitReset.usedPercent
+    };
+  }
+
+  const statusReset = statusQuota?.resetAt ? Date.parse(statusQuota.resetAt) : 0;
+
+  if (Number.isFinite(statusReset) && statusReset > 0) {
+    return {
+      label: 'Model quota',
+      resetAt: statusReset,
+      usedPercent: statusQuota?.usedPercentage
+    };
+  }
+
+  return undefined;
+}
+
+function resetPriority(label: string): number {
+  return label.toLowerCase() === 'primary' ? 0 : 1;
+}
+
+function titleCase(value: string): string {
+  return value.length === 0 ? value : `${value[0].toUpperCase()}${value.slice(1)}`;
+}
+
+function formatRateLimits(rateLimits?: RateLimitSnapshot[]): string {
+  if (!rateLimits || rateLimits.length === 0) {
+    return '';
+  }
+
+  const summary = rateLimits
+    .filter((limit) => limit.usedPercent > 0 || limit.resetsAt)
+    .map((limit) => {
+      const reset = limit.resetsAt ? ` resets ${new Date(limit.resetsAt * 1000).toLocaleTimeString()}` : '';
+      return `${limit.label}: ${Math.round(limit.usedPercent)}%${reset}`;
+    })
+    .join('; ');
+
+  return summary ? ` Rate limits: ${summary}.` : '';
+}
+
+function summarizeStatusQuota(signals: AntigravityStatusSignal[]): { remainingPercentage: number; usedPercentage: number; resetAt?: string } | undefined {
+  if (signals.length === 0) {
+    return undefined;
+  }
+
+  const remainingPercentage = signals.reduce((sum, signal) => sum + signal.remainingPercentage, 0) / signals.length;
+  const resetAt = signals
+    .map((signal) => signal.resetAt)
+    .filter((value): value is string => Boolean(value))
+    .sort()[0];
+
+  return {
+    remainingPercentage,
+    usedPercentage: 100 - remainingPercentage,
+    resetAt
+  };
+}
+
+function getStatusCreditsUsed(signals: AntigravityStatusSignal[]): number {
+  const signal = signals.find((candidate) => candidate.promptCredits || candidate.flowCredits);
+
+  if (!signal) {
+    return 0;
+  }
+
+  const promptUsed = signal.promptCredits ? Math.max(0, signal.promptCredits.monthly - signal.promptCredits.available) : 0;
+  const flowUsed = signal.flowCredits ? Math.max(0, signal.flowCredits.monthly - signal.flowCredits.available) : 0;
+  return promptUsed + flowUsed;
+}
+
+function getMessageRecords(agentId: string, resetAt?: number): MessageRecord[] {
+  const config = vscode.workspace.getConfiguration('agentInspector');
+  const trackMessageHistory = config.get<boolean>('trackMessageHistory', true);
+
+  if (!trackMessageHistory) {
+    return [];
+  }
+
+  return messageRecords.filter((message) => message.agentId === agentId && (!resetAt || message.createdAt >= resetAt));
+}
+
+function getUsageFileMessages(signals: UsageFileSignal[], resetAt?: number): MessageRecord[] {
+  return dedupeMessages(signals.flatMap((signal) => signal.messages.filter((message) => !resetAt || message.createdAt >= resetAt)));
+}
+
+function dedupeMessages(messages: MessageRecord[]): MessageRecord[] {
+  const seen = new Set<string>();
+  const deduped: MessageRecord[] = [];
+
+  for (const message of messages) {
+    const key = [
+      message.agentId,
+      message.modelName || '',
+      message.note,
+      message.promptTokens,
+      message.responseTokens,
+      message.totalTokens,
+      Math.floor(message.createdAt / 1000)
+    ].join('|');
+
+    if (seen.has(key)) {
+      continue;
+    }
+
+    seen.add(key);
+    deduped.push(message);
+  }
+
+  return deduped;
+}
+
+function getConfiguredModels(profile: AgentProfile): ConfiguredModel[] {
+  const config = vscode.workspace.getConfiguration('agentInspector');
+  return config.get<ConfiguredModel[]>('antigravityModels', [])
+    .filter((model) => model.agentId === profile.id && model.name);
+}
+
+function getModelBreakdown(
+  profile: AgentProfile,
+  messages: MessageRecord[],
+  configuredModels = getConfiguredModels(profile),
+  statusSignals: AntigravityStatusSignal[] = []
+): ModelBreakdown[] {
+  const byName = new Map<string, ModelBreakdown>();
+
+  for (const signal of statusSignals) {
+    byName.set(signal.label, {
+      name: signal.label,
+      tokens: 0,
+      promptTokens: 0,
+      responseTokens: 0,
+      creditsUsed: 0,
+      contextWindow: inferContextWindow(signal.label, profile.contextWindow),
+      percentUsed: Math.round(100 - signal.remainingPercentage),
+      messages: 0,
+      unknownTokenMessages: 0,
+      quotaRemainingPercentage: signal.remainingPercentage,
+      quotaResetAt: signal.resetAt,
+      source: 'Exact Antigravity quota from local User Status API; token totals are not exposed.'
+    });
+  }
+
+  for (const model of configuredModels) {
+    if (byName.has(model.name)) {
+      continue;
+    }
+
+    byName.set(model.name, {
+      name: model.name,
+      tokens: 0,
+      promptTokens: 0,
+      responseTokens: 0,
+      creditsUsed: 0,
+      contextWindow: model.contextWindow || profile.contextWindow,
+      percentUsed: 0,
+      messages: 0,
+      unknownTokenMessages: 0,
+      source: 'Available in Antigravity; exact token telemetry not found in accessible local metadata.'
+    });
+  }
+
+  for (const message of messages) {
+    const name = message.modelName || inferModelName(profile, message.note);
+    const existing = byName.get(name) || {
+      name,
+      tokens: 0,
+      promptTokens: 0,
+      responseTokens: 0,
+      creditsUsed: 0,
+      contextWindow: inferContextWindow(name, profile.contextWindow),
+      percentUsed: 0,
+      messages: 0,
+      unknownTokenMessages: 0,
+      source: 'Usage log or manual message telemetry.'
+    };
+
+    existing.tokens += message.totalTokens;
+    existing.promptTokens += message.promptTokens;
+    existing.responseTokens += message.responseTokens;
+    existing.creditsUsed += message.creditsUsed;
+    existing.messages += 1;
+    existing.unknownTokenMessages += message.tokensKnown ? 0 : 1;
+    existing.percentUsed = existing.contextWindow === 0 ? 0 : Math.min(100, Math.round((existing.tokens / existing.contextWindow) * 100));
+    existing.source = message.tokensKnown && message.modelName ? 'Exact model from usage log.' : existing.source;
+    byName.set(name, existing);
+  }
+
+  return [...byName.values()].sort((a, b) => b.tokens - a.tokens || b.percentUsed - a.percentUsed || a.name.localeCompare(b.name));
+}
+
+function getSourceDiagnostics(
+  profile: AgentProfile,
+  usageFiles: UsageFileSignal[],
+  extensions: ExtensionSignal[],
+  models: ModelBreakdown[],
+  statusSignals: AntigravityStatusSignal[] = []
+): SourceDiagnostic[] {
+  const diagnostics: SourceDiagnostic[] = [];
+
+  if (lastAntigravityStatusDiagnostic && profile.id === 'antigravity') {
+    diagnostics.push(lastAntigravityStatusDiagnostic);
+  }
+
+  if (statusSignals.length > 0) {
+    diagnostics.push({
+      label: 'Antigravity User Status API',
+      status: 'exact',
+      note: `${statusSignals.length} model quota row(s) read from the local Antigravity language server.`
+    });
+  }
+
+  for (const extension of extensions) {
+    diagnostics.push({
+      label: extension.displayName,
+      status: 'available',
+      note: `IDE extension detected: ${extension.extensionId}.`
+    });
+  }
+
+  for (const usageFile of usageFiles) {
+    const unknownMessages = usageFile.messages.filter((message) => !message.tokensKnown).length;
+    diagnostics.push({
+      label: path.basename(usageFile.filePath),
+      status: usageFile.tokens > 0 ? 'exact' : unknownMessages > 0 ? 'available' : 'missing',
+      note: usageFile.tokens > 0
+        ? `${formatTokenCount(usageFile.tokens)} exact tokens read from ${usageFile.filePath}.`
+        : unknownMessages > 0
+          ? `${unknownMessages} query event(s) found in ${usageFile.filePath}, but exact token metadata was not exposed.`
+          : `Scanned ${usageFile.filePath}, but no token metadata was found.`
+    });
+  }
+
+  const exactModels = models.filter((model) => model.tokens > 0);
+  const configuredModels = models.filter((model) => model.tokens === 0);
+
+  if (exactModels.length > 0) {
+    diagnostics.push({
+      label: 'Exact model telemetry',
+      status: 'exact',
+      note: `${exactModels.length} model row(s) include exact token metadata.`
+    });
+  }
+
+  if (configuredModels.length > 0) {
+    diagnostics.push({
+      label: `${profile.name} configured models`,
+      status: 'available',
+      note: `${configuredModels.length} model row(s) are available/configured, but exact token metadata was not found.`
+    });
+  }
+
+  if (diagnostics.length === 0) {
+    diagnostics.push({
+      label: profile.name,
+      status: 'missing',
+      note: 'No extension, usage log, or token metadata source was detected for this provider.'
+    });
+  }
+
+  return diagnostics;
+}
+
+function inferModelName(profile: AgentProfile, value: string): string {
+  const normalizedValue = value.toLowerCase();
+
+  if (normalizedValue.includes('flash')) {
+    return 'Gemini Flash';
+  }
+
+  if (normalizedValue.includes('sonnet')) {
+    return 'Claude Sonnet';
+  }
+
+  if (normalizedValue.includes('opus')) {
+    return 'Claude Opus';
+  }
+
+  if (normalizedValue.includes('gpt-oss')) {
+    return 'GPT-OSS';
+  }
+
+  return profile.modelHint;
+}
+
+function inferContextWindow(modelName: string, fallback: number): number {
+  const normalizedModel = modelName.toLowerCase();
+
+  if (normalizedModel.includes('gemini')) {
+    return 1000000;
+  }
+
+  if (normalizedModel.includes('claude')) {
+    return 200000;
+  }
+
+  return fallback;
+}
+
+async function refreshAntigravityStatusSignals(): Promise<void> {
+  const config = vscode.workspace.getConfiguration('agentInspector');
+  const enabled = config.get<boolean>('autoDiscoverAntigravityStatusApi', true);
+
+  if (!enabled) {
+    lastAntigravityStatusSignals = [];
+    lastAntigravityStatusDiagnostic = undefined;
+    return;
+  }
+
+  try {
+    const server = await discoverAntigravityServer();
+
+    if (!server) {
+      lastAntigravityStatusSignals = [];
+      lastAntigravityStatusDiagnostic = {
+        label: 'Antigravity local status API',
+        status: 'missing',
+        note: 'No reachable Antigravity language server with a CSRF token was detected.'
+      };
+      return;
+    }
+
+    const apiPath = config.get<string>('antigravityStatusApiPath', '/exa.language_server_pb.LanguageServerService/GetUserStatus');
+    const response = await requestAntigravityStatus(server, apiPath);
+    lastAntigravityStatusSignals = parseAntigravityStatus(response);
+    lastAntigravityStatusDiagnostic = {
+      label: `Antigravity local status API :${server.port}`,
+      status: lastAntigravityStatusSignals.length > 0 ? 'exact' : 'available',
+      note: lastAntigravityStatusSignals.length > 0
+        ? `Connected over ${server.protocol.toUpperCase()} and read ${lastAntigravityStatusSignals.length} model quota row(s).`
+        : 'Connected, but the User Status response did not include model quota rows.'
+    };
+  } catch (error) {
+    lastAntigravityStatusSignals = [];
+    lastAntigravityStatusDiagnostic = {
+      label: 'Antigravity local status API',
+      status: 'missing',
+      note: `Could not read User Status: ${error instanceof Error ? error.message : String(error)}`
+    };
+  }
+}
+
+async function discoverAntigravityServer(): Promise<AntigravityServerInfo | undefined> {
+  const candidates = await findAntigravityProcessCandidates();
+
+  for (const candidate of candidates) {
+    const ports = await getListeningPortsForProcess(candidate.pid, candidate.extensionPort);
+
+    for (const port of ports) {
+      const server = await probeAntigravityPort(port, candidate.csrfToken);
+
+      if (server) {
+        return server;
+      }
+    }
+  }
+
+  return undefined;
+}
+
+async function findAntigravityProcessCandidates(): Promise<Array<{ pid: number; extensionPort: number; csrfToken: string }>> {
+  if (process.platform === 'win32') {
+    return findWindowsAntigravityProcessCandidates();
+  }
+
+  const processName = process.platform === 'darwin'
+    ? `language_server_macos${process.arch === 'arm64' ? '_arm' : ''}`
+    : `language_server_linux${process.arch === 'arm64' ? '_arm' : '_x64'}`;
+  const { stdout } = await execAsync(`ps -A -ww -o pid,args | grep "${processName[0]}${processName.slice(1)}"`, { timeout: 8000 });
+  return parseAntigravityProcessRows(stdout);
+}
+
+async function findWindowsAntigravityProcessCandidates(): Promise<Array<{ pid: number; extensionPort: number; csrfToken: string }>> {
+  const script = [
+    '[Console]::OutputEncoding = [System.Text.Encoding]::UTF8',
+    "$p = Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -match 'csrf_token' -and $_.CommandLine -match 'extension_server_port' }",
+    "if ($p) { @($p) | Select-Object ProcessId,CommandLine | ConvertTo-Json -Compress } else { '[]' }"
+  ].join('; ');
+  const { stdout } = await execAsync(`powershell -ExecutionPolicy Bypass -NoProfile -Command "${script}"`, { timeout: 10000 });
+
+  try {
+    const data = JSON.parse(stdout.trim()) as Array<{ ProcessId?: number; CommandLine?: string }> | { ProcessId?: number; CommandLine?: string };
+    const rows = Array.isArray(data) ? data : [data];
+    return rows.flatMap((row) => {
+      const parsed = parseAntigravityProcessCommand(row.CommandLine || '', row.ProcessId || 0);
+      return parsed ? [parsed] : [];
+    });
+  } catch {
+    return [];
+  }
+}
+
+function parseAntigravityProcessRows(stdout: string): Array<{ pid: number; extensionPort: number; csrfToken: string }> {
+  return stdout
+    .split(/\r?\n/)
+    .flatMap((line) => {
+      const match = line.trim().match(/^(\d+)\s+(.+)$/);
+
+      if (!match) {
+        return [];
+      }
+
+      const parsed = parseAntigravityProcessCommand(match[2], Number(match[1]));
+      return parsed ? [parsed] : [];
+    });
+}
+
+function parseAntigravityProcessCommand(commandLine: string, pid: number): { pid: number; extensionPort: number; csrfToken: string } | undefined {
+  if (!pid || !commandLine.includes('--csrf_token') || !commandLine.includes('--extension_server_port')) {
+    return undefined;
+  }
+
+  if (!commandLine.includes('--app_data_dir') || !/app_data_dir\s+["']?antigravity/i.test(commandLine)) {
+    return undefined;
+  }
+
+  const port = firstNumber(commandLine, [/--extension_server_port[=\s]+(\d+)/]);
+  const csrfToken = firstString(commandLine, [/--csrf_token[=\s]+["']?([a-zA-Z0-9\-_.]+)/]);
+
+  if (!csrfToken) {
+    return undefined;
+  }
+
+  return {
+    pid,
+    extensionPort: port,
+    csrfToken
+  };
+}
+
+async function getListeningPortsForProcess(pid: number, extensionPort: number): Promise<number[]> {
+  const ports = new Set<number>();
+
+  if (extensionPort > 0) {
+    ports.add(extensionPort);
+  }
+
+  const command = process.platform === 'win32'
+    ? `netstat -ano | findstr "${pid}" | findstr "LISTENING"`
+    : `lsof -nP -a -iTCP -sTCP:LISTEN -p ${pid}`;
+
+  try {
+    const { stdout } = await execAsync(command, { timeout: 5000 });
+    const regex = /(?:TCP|UDP)\s+(?:\*|[\d.]+|\[[\da-f:]+\]):(\d+)\s+\(LISTEN\)|(?:127\.0\.0\.1|0\.0\.0\.0|\[::1?\]):(\d+)\s+\S+\s+LISTENING/gi;
+    let match: RegExpExecArray | null;
+
+    while ((match = regex.exec(stdout)) !== null) {
+      const port = Number(match[1] || match[2]);
+
+      if (Number.isInteger(port) && port > 0) {
+        ports.add(port);
+      }
+    }
+  } catch {
+    // The command-line port is still worth probing even when lsof/netstat is unavailable.
+  }
+
+  return [...ports].sort((a, b) => a - b);
+}
+
+async function probeAntigravityPort(port: number, csrfToken: string): Promise<AntigravityServerInfo | undefined> {
+  const config = vscode.workspace.getConfiguration('agentInspector');
+  const apiPath = config.get<string>('antigravityStatusApiPath', '/exa.language_server_pb.LanguageServerService/GetUserStatus');
+
+  for (const protocol of ['https', 'http'] as const) {
+    try {
+      const response = await requestJson<unknown>(protocol, '127.0.0.1', port, apiPath, {
+        metadata: {
+          ideName: 'antigravity',
+          extensionName: 'antigravity',
+          locale: 'en'
+        }
+      }, csrfToken, 3500);
+
+      if (response.statusCode === 200) {
+        return { port, csrfToken, protocol };
+      }
+    } catch {
+      // Try the next protocol/port.
+    }
+  }
+
+  return undefined;
+}
+
+async function requestAntigravityStatus(server: AntigravityServerInfo, apiPath: string): Promise<AntigravityUserStatusResponse> {
+  const response = await requestJson<AntigravityUserStatusResponse>(server.protocol, '127.0.0.1', server.port, apiPath, {
+    metadata: {
+      ideName: 'antigravity',
+      extensionName: 'antigravity',
+      locale: 'en'
+    }
+  }, server.csrfToken, 12000);
+
+  if (response.statusCode === 401 || response.statusCode === 403) {
+    throw new Error(`Antigravity rejected the local CSRF token (${response.statusCode}).`);
+  }
+
+  if (response.statusCode !== 200) {
+    throw new Error(`Antigravity local server returned HTTP ${response.statusCode}.`);
+  }
+
+  return response.data;
+}
+
+function requestJson<T>(
+  protocol: 'https' | 'http',
+  hostname: string,
+  port: number,
+  requestPath: string,
+  body: unknown,
+  csrfToken: string,
+  timeout: number
+): Promise<{ statusCode: number; data: T }> {
+  return new Promise((resolve, reject) => {
+    const requestBody = JSON.stringify(body);
+    const requestModule = protocol === 'https' ? https : http;
+    const req = requestModule.request({
+      hostname,
+      port,
+      path: requestPath,
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Content-Length': Buffer.byteLength(requestBody),
+        'Connect-Protocol-Version': '1',
+        'X-Codeium-Csrf-Token': csrfToken
+      },
+      timeout,
+      agent: false,
+      ...(protocol === 'https' ? { rejectUnauthorized: false } : {})
+    }, (res) => {
+      let responseBody = '';
+      res.on('data', (chunk) => {
+        responseBody += chunk;
+      });
+      res.on('end', () => {
+        try {
+          resolve({
+            statusCode: res.statusCode || 0,
+            data: responseBody ? JSON.parse(responseBody) as T : {} as T
+          });
+        } catch {
+          reject(new Error(`Invalid JSON response from Antigravity local server (${res.statusCode || 0}).`));
+        }
+      });
+    });
+
+    req.on('error', reject);
+    req.on('timeout', () => {
+      req.destroy(new Error('Antigravity local server request timed out.'));
+    });
+    req.write(requestBody);
+    req.end();
+  });
+}
+
+function parseAntigravityStatus(response: AntigravityUserStatusResponse): AntigravityStatusSignal[] {
+  const userStatus = response.userStatus;
+  const rows = userStatus?.cascadeModelConfigData?.clientModelConfigs || [];
+  const planStatus = userStatus?.planStatus;
+  const promptCredits = creditPool(planStatus?.availablePromptCredits, planStatus?.planInfo?.monthlyPromptCredits);
+  const flowCredits = creditPool(planStatus?.availableFlowCredits, planStatus?.planInfo?.monthlyFlowCredits);
+
+  return rows
+    .filter((row) => row.quotaInfo && row.label)
+    .map((row) => {
+      const label = row.label || row.modelOrAlias?.model || 'Antigravity model';
+      return {
+        agentId: inferAgentIdFromAntigravityModel(label, row.modelOrAlias?.model),
+        modelId: row.modelOrAlias?.model || label,
+        label,
+        remainingPercentage: Math.max(0, Math.min(100, (row.quotaInfo?.remainingFraction || 0) * 100)),
+        resetAt: row.quotaInfo?.resetTime,
+        promptCredits,
+        flowCredits,
+        userEmail: userStatus?.email,
+        userTier: userStatus?.userTier?.name || planStatus?.planInfo?.planName || planStatus?.planInfo?.teamsTier,
+        readAt: Date.now()
+      };
+    });
+}
+
+function creditPool(available?: number, monthly?: number): CreditPool | undefined {
+  if (available === undefined || monthly === undefined || monthly <= 0) {
+    return undefined;
+  }
+
+  return { available, monthly };
+}
+
+function inferAgentIdFromAntigravityModel(label: string, modelId = ''): string {
+  const value = `${label} ${modelId}`.toLowerCase();
+
+  if (value.includes('claude')) {
+    return 'claude';
+  }
+
+  if (value.includes('gpt')) {
+    return 'gpt-oss';
+  }
+
+  if (value.includes('gemini') || value.includes('model_placeholder')) {
+    return 'gemini';
+  }
+
+  return 'antigravity';
+}
+
+function getUsageFileSignals(): UsageFileSignal[] {
+  const config = vscode.workspace.getConfiguration('agentInspector');
+  const usageFiles = config.get<UsageFileConfig[]>('usageFiles', []);
+  const codexSessionFiles = config.get<boolean>('autoDiscoverCodexSessions', true) ? discoverCodexSessionFiles() : [];
+  const antigravityLogFiles = config.get<boolean>('autoDiscoverAntigravityLogs', true) ? discoverAntigravityUsageFiles() : [];
+  const discoveredUsageFiles = [
+    ...antigravityLogFiles.filter((usageFile) => codexSessionFiles.length === 0 || usageFile.agentId !== 'codex'),
+    ...codexSessionFiles
+  ];
+  const signals: UsageFileSignal[] = [];
+
+  for (const usageFile of [...discoveredUsageFiles, ...usageFiles]) {
+    const profile = AGENT_PROFILES.find((candidate) => candidate.id === usageFile.agentId);
+
+    if (!profile || !usageFile.filePath) {
+      continue;
+    }
+
+    const resolvedPath = resolveConfiguredPath(usageFile.filePath);
+    const signal = readUsageFile(profile, resolvedPath, usageFile.format || 'auto');
+
+    if (signal) {
+      signals.push(signal);
+    }
+  }
+
+  return signals;
+}
+
+function discoverCodexSessionFiles(): UsageFileConfig[] {
+  const sessionsRoot = path.join(os.homedir(), '.codex', 'sessions');
+
+  if (!fs.existsSync(sessionsRoot)) {
+    return [];
+  }
+
+  return findFiles(sessionsRoot, 5, (candidate) => path.basename(candidate).startsWith('rollout-') && candidate.endsWith('.jsonl'))
+    .map((filePath) => ({
+      agentId: 'codex',
+      filePath,
+      format: 'jsonl' as const
+    }));
+}
+
+function discoverAntigravityUsageFiles(): UsageFileConfig[] {
+  const logsRoot = path.join(os.homedir(), 'Library', 'Application Support', 'Antigravity', 'logs');
+  const configs: UsageFileConfig[] = [];
+
+  if (!fs.existsSync(logsRoot)) {
+    return configs;
+  }
+
+  for (const filePath of findFiles(logsRoot, 8, (candidate) => candidate.endsWith(path.join('openai.chatgpt', 'Codex.log')))) {
+    configs.push({
+      agentId: 'codex',
+      filePath,
+      format: 'text'
+    });
+  }
+
+  const antigravityLogNames = new Set<string>();
+
+  for (const filePath of findFiles(logsRoot, 8, (candidate) => candidate.endsWith(path.join('google.antigravity', 'Antigravity.log')) || path.basename(candidate) === 'cloudcode.log')) {
+    if (antigravityLogNames.has(filePath)) {
+      continue;
+    }
+
+    antigravityLogNames.add(filePath);
+    configs.push({
+      agentId: 'antigravity',
+      filePath,
+      format: 'text'
+    });
+  }
+
+  return configs;
+}
+
+function findFiles(root: string, maxDepth: number, predicate: (filePath: string) => boolean): string[] {
+  const results: string[] = [];
+
+  function visit(currentPath: string, depth: number): void {
+    if (depth > maxDepth) {
+      return;
+    }
+
+    let entries: fs.Dirent[];
+
+    try {
+      entries = fs.readdirSync(currentPath, { withFileTypes: true });
+    } catch {
+      return;
+    }
+
+    for (const entry of entries) {
+      const entryPath = path.join(currentPath, entry.name);
+
+      if (entry.isDirectory()) {
+        visit(entryPath, depth + 1);
+      } else if (entry.isFile() && predicate(entryPath)) {
+        results.push(entryPath);
+      }
+    }
+  }
+
+  visit(root, 0);
+  return results;
+}
+
+function resolveConfiguredPath(filePath: string): string {
+  const workspaceFolder = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath || '';
+
+  return filePath
+    .replace('${workspaceFolder}', workspaceFolder)
+    .replace('${home}', os.homedir())
+    .replace(/^~(?=$|\/|\\)/, os.homedir());
+}
+
+function readUsageFile(profile: AgentProfile, filePath: string, format: UsageFileConfig['format']): UsageFileSignal | undefined {
+  try {
+    if (!fs.existsSync(filePath)) {
+      return undefined;
+    }
+
+    const stat = fs.statSync(filePath);
+
+    if (!stat.isFile()) {
+      return undefined;
+    }
+
+    const content = fs.readFileSync(filePath, 'utf8');
+
+    if (profile.id === 'codex' && isCodexSessionFile(filePath)) {
+      return parseCodexSessionUsage(profile, filePath, content, stat.mtimeMs);
+    }
+
+    const detectedFormat = format === 'auto' || !format ? detectUsageFileFormat(filePath, content) : format;
+    const parsed = detectedFormat === 'json'
+      ? parseJsonUsage(profile, filePath, content, stat.mtimeMs)
+      : detectedFormat === 'jsonl'
+        ? parseJsonlUsage(profile, filePath, content, stat.mtimeMs)
+        : parseTextUsage(profile, filePath, content, stat.mtimeMs);
+
+    return parsed;
+  } catch {
+    return undefined;
+  }
+}
+
+function detectUsageFileFormat(filePath: string, content: string): 'json' | 'jsonl' | 'text' {
+  const extension = path.extname(filePath).toLowerCase();
+
+  if (extension === '.json') {
+    return 'json';
+  }
+
+  if (extension === '.jsonl' || extension === '.ndjson') {
+    return 'jsonl';
+  }
+
+  const trimmed = content.trim();
+
+  if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+    return 'json';
+  }
+
+  if (trimmed.split(/\r?\n/).some((line) => line.trim().startsWith('{'))) {
+    return 'jsonl';
+  }
+
+  return 'text';
+}
+
+function isCodexSessionFile(filePath: string): boolean {
+  return filePath.includes(`${path.sep}.codex${path.sep}sessions${path.sep}`)
+    && path.basename(filePath).startsWith('rollout-')
+    && filePath.endsWith('.jsonl');
+}
+
+function parseCodexSessionUsage(profile: AgentProfile, filePath: string, content: string, modifiedAt: number): UsageFileSignal | undefined {
+  let latestTotal: Pick<MessageRecord, 'promptTokens' | 'responseTokens' | 'totalTokens'> | undefined;
+  let latestContextWindow = 0;
+  let latestContextTokens = 0;
+  let latestRateLimits: RateLimitSnapshot[] = [];
+  let pendingUserMessage = '';
+  let pendingEncryptedThinking = false;
+  let pendingThinking: string[] = [];
+  let pendingAgentResponses: string[] = [];
+  const messages: MessageRecord[] = [];
+
+  content
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .forEach((line, index) => {
+      let row: unknown;
+
+      try {
+        row = JSON.parse(line) as unknown;
+      } catch {
+        return;
+      }
+
+      const record = row as { timestamp?: string; type?: string; payload?: Record<string, unknown> };
+      const payload = record.payload;
+
+      const userMessage = codexUserMessageFromRecord(record);
+
+      if (userMessage) {
+        pendingUserMessage = userMessage;
+        pendingEncryptedThinking = false;
+        pendingThinking = [];
+        pendingAgentResponses = [];
+        return;
+      }
+
+      const thinking = codexThinkingFromRecord(record);
+
+      if (thinking.encrypted) {
+        pendingEncryptedThinking = true;
+      }
+
+      if (thinking.text) {
+        pendingThinking.push(thinking.text);
+        return;
+      }
+
+      const agentResponse = codexAgentResponseFromRecord(record);
+
+      if (agentResponse) {
+        pendingAgentResponses.push(agentResponse);
+        return;
+      }
+
+      if (record.type !== 'event_msg' || payload?.type !== 'token_count') {
+        return;
+      }
+
+      const info = payload.info as Record<string, unknown> | undefined;
+      const rateLimits = payload.rate_limits as Record<string, unknown> | undefined;
+      const totalUsage = info?.total_token_usage;
+      const lastUsage = info?.last_token_usage;
+      const createdAt = record.timestamp ? Date.parse(record.timestamp) : modifiedAt + index;
+      const modelName = objectString(info, ['model']) || 'Codex session';
+
+      latestTotal = tokenUsageFromCodexObject(totalUsage);
+      latestContextWindow = objectNumber(info, ['model_context_window']) || latestContextWindow;
+      latestRateLimits = parseCodexRateLimits(rateLimits);
+
+      const last = tokenUsageFromCodexObject(lastUsage);
+      latestContextTokens = last.totalTokens || latestContextTokens;
+
+      if (last.totalTokens > 0) {
+        messages.push(usageFileMessage(
+          profile.id,
+          pendingUserMessage ? summarizeMessageContent(pendingUserMessage) : `Codex query ${messages.length + 1}`,
+          last.promptTokens,
+          last.responseTokens,
+          last.totalTokens,
+          estimateCredits(last.totalTokens),
+          Number.isFinite(createdAt) ? createdAt : modifiedAt + index,
+          modelName,
+          true,
+          pendingUserMessage,
+          pendingUserMessage,
+          buildThinkingText(pendingThinking, pendingEncryptedThinking),
+          pendingAgentResponses.join('\n\n')
+        ));
+        pendingUserMessage = '';
+        pendingEncryptedThinking = false;
+        pendingThinking = [];
+        pendingAgentResponses = [];
+      }
+    });
+
+  if (!latestTotal || latestTotal.totalTokens === 0) {
+    return undefined;
+  }
+
+  return {
+    agentId: profile.id,
+    filePath,
+    tokens: latestTotal.totalTokens,
+    promptTokens: latestTotal.promptTokens,
+    responseTokens: latestTotal.responseTokens,
+    creditsUsed: estimateCredits(latestTotal.totalTokens),
+    messages: dedupeMessages(messages).slice(-500),
+    note: 'Read Codex session token_count events from ~/.codex/sessions. Totals use the latest cumulative session usage; message rows use last_token_usage per query.',
+    readAt: Date.now(),
+    contextWindow: latestContextWindow || undefined,
+    contextTokens: latestContextTokens || undefined,
+    rateLimits: latestRateLimits
+  };
+}
+
+function codexThinkingFromRecord(record: { type?: string; payload?: Record<string, unknown> }): { text: string; encrypted: boolean } {
+  const payload = record.payload;
+
+  if (record.type !== 'response_item' || payload?.type !== 'reasoning') {
+    return { text: '', encrypted: false };
+  }
+
+  const summaryText = messageContentText(payload.summary);
+  const contentText = messageContentText(payload.content);
+  const text = [summaryText, contentText].filter(Boolean).join('\n\n');
+
+  return {
+    text,
+    encrypted: Boolean(payload.encrypted_content)
+  };
+}
+
+function codexAgentResponseFromRecord(record: { type?: string; payload?: Record<string, unknown> }): string {
+  const payload = record.payload;
+
+  if (!payload) {
+    return '';
+  }
+
+  if (record.type === 'event_msg' && payload.type === 'agent_message') {
+    return typeof payload.message === 'string' ? payload.message : '';
+  }
+
+  if (record.type === 'response_item' && payload.type === 'message' && payload.role === 'assistant') {
+    return messageContentText(payload.content);
+  }
+
+  return '';
+}
+
+function buildThinkingText(thinking: string[], hasEncryptedThinking: boolean): string {
+  const visibleThinking = thinking.filter(Boolean).join('\n\n');
+
+  if (visibleThinking) {
+    return hasEncryptedThinking
+      ? `${visibleThinking}\n\n[Some reasoning entries are encrypted by Codex and are not exposed in the local session file.]`
+      : visibleThinking;
+  }
+
+  return hasEncryptedThinking
+    ? '[Reasoning/thinking content is encrypted by Codex and is not exposed in the local session file.]'
+    : '';
+}
+
+function codexUserMessageFromRecord(record: { type?: string; payload?: Record<string, unknown> }): string {
+  const payload = record.payload;
+
+  if (!payload) {
+    return '';
+  }
+
+  if (record.type === 'event_msg' && payload.type === 'user_message') {
+    return typeof payload.message === 'string' ? payload.message : '';
+  }
+
+  if (record.type === 'response_item' && payload.type === 'message' && payload.role === 'user') {
+    return messageContentText(payload.content);
+  }
+
+  return '';
+}
+
+function messageContentText(value: unknown): string {
+  if (typeof value === 'string') {
+    return value;
+  }
+
+  if (!Array.isArray(value)) {
+    return '';
+  }
+
+  return value
+    .map((item) => {
+      if (typeof item === 'string') {
+        return item;
+      }
+
+      if (!item || typeof item !== 'object') {
+        return '';
+      }
+
+      const record = item as Record<string, unknown>;
+      return typeof record.text === 'string'
+        ? record.text
+        : typeof record.content === 'string'
+          ? record.content
+          : typeof record.message === 'string'
+            ? record.message
+            : '';
+    })
+    .filter(Boolean)
+    .join('\n\n');
+}
+
+function summarizeMessageContent(content: string): string {
+  const normalized = content.replace(/\s+/g, ' ').trim();
+
+  if (normalized.length <= 96) {
+    return normalized || 'Codex query';
+  }
+
+  return `${normalized.slice(0, 93)}...`;
+}
+
+function tokenUsageFromCodexObject(value: unknown): Pick<MessageRecord, 'promptTokens' | 'responseTokens' | 'totalTokens'> {
+  const promptTokens = objectNumber(value, ['input_tokens', 'inputTokens', 'prompt_tokens', 'promptTokens']);
+  const responseTokens = objectNumber(value, ['output_tokens', 'outputTokens', 'completion_tokens', 'completionTokens']);
+  const totalTokens = objectNumber(value, ['total_tokens', 'totalTokens']) || promptTokens + responseTokens;
+
+  return {
+    promptTokens,
+    responseTokens,
+    totalTokens
+  };
+}
+
+function parseCodexRateLimits(value: unknown): RateLimitSnapshot[] {
+  if (!value || typeof value !== 'object') {
+    return [];
+  }
+
+  const record = value as Record<string, unknown>;
+  return ['primary', 'secondary']
+    .flatMap((key) => {
+      const row = record[key];
+
+      if (!row || typeof row !== 'object') {
+        return [];
+      }
+
+      const rowRecord = row as Record<string, unknown>;
+      const usedPercent = objectNumber(rowRecord, ['used_percent', 'usedPercent']);
+
+      return [{
+        label: key,
+        usedPercent,
+        windowMinutes: objectNumber(rowRecord, ['window_minutes', 'windowMinutes']) || undefined,
+        resetsAt: objectNumber(rowRecord, ['resets_at', 'resetsAt']) || undefined
+      }];
+    });
+}
+
+function parseJsonUsage(profile: AgentProfile, filePath: string, content: string, modifiedAt: number): UsageFileSignal | undefined {
+  const data = JSON.parse(content) as unknown;
+  const rows = extractUsageRows(data);
+  return buildUsageFileSignal(profile, filePath, rows, modifiedAt, 'Read token usage from JSON file.');
+}
+
+function parseJsonlUsage(profile: AgentProfile, filePath: string, content: string, modifiedAt: number): UsageFileSignal | undefined {
+  const rows = content
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .slice(-500)
+    .flatMap((line) => {
+      try {
+        return [JSON.parse(line) as unknown];
+      } catch {
+        return [];
+      }
+    });
+
+  return buildUsageFileSignal(profile, filePath, rows, modifiedAt, 'Read token usage from JSONL file.');
+}
+
+function extractUsageRows(data: unknown): unknown[] {
+  const rows: unknown[] = [];
+
+  function visit(value: unknown): void {
+    if (!value || typeof value !== 'object') {
+      return;
+    }
+
+    if (Array.isArray(value)) {
+      for (const item of value) {
+        visit(item);
+      }
+      return;
+    }
+
+    if (objectLooksLikeUsage(value)) {
+      rows.push(value);
+    }
+
+    for (const child of Object.values(value as Record<string, unknown>)) {
+      visit(child);
+    }
+  }
+
+  visit(data);
+  return rows.length > 0 ? rows : Array.isArray(data) ? data : [data];
+}
+
+function objectLooksLikeUsage(value: unknown): boolean {
+  if (!value || typeof value !== 'object') {
+    return false;
+  }
+
+  const record = value as Record<string, unknown>;
+  const keys = Object.keys(record).join(' ').toLowerCase();
+  return /tokens?|usage|cost|credits?/.test(keys)
+    && /(total|prompt|input|completion|output|candidate|response|cached|reasoning)/.test(keys);
+}
+
+function parseTextUsage(profile: AgentProfile, filePath: string, content: string, modifiedAt: number): UsageFileSignal | undefined {
+  const keyValueMessages = parseKeyValueUsageMessages(profile.id, filePath, content, modifiedAt);
+  const queryMessages = parseAntigravityQueryMessages(profile.id, filePath, content, modifiedAt);
+
+  if (keyValueMessages.length > 0) {
+    const messages = dedupeMessages([...keyValueMessages, ...queryMessages]);
+    const tokens = messages.reduce((sum, message) => sum + message.totalTokens, 0);
+    const promptTokens = messages.reduce((sum, message) => sum + message.promptTokens, 0);
+    const responseTokens = messages.reduce((sum, message) => sum + message.responseTokens, 0);
+    const creditsUsed = messages.reduce((sum, message) => sum + message.creditsUsed, 0);
+
+    return {
+      agentId: profile.id,
+      filePath,
+      tokens,
+      promptTokens,
+      responseTokens,
+      creditsUsed,
+      messages,
+      note: queryMessages.length > 0 ? 'Read token usage and query events from key-value log lines.' : 'Read token usage from key-value log lines.',
+      readAt: Date.now()
+    };
+  }
+
+  if (queryMessages.length > 0) {
+    return {
+      agentId: profile.id,
+      filePath,
+      tokens: 0,
+      promptTokens: 0,
+      responseTokens: 0,
+      creditsUsed: 0,
+      messages: queryMessages,
+      note: 'Read query events from Antigravity logs; exact token counts were not exposed.',
+      readAt: Date.now()
+    };
+  }
+
+  const total = firstNumber(content, [
+    /total[_\s-]*tokens?\D+(\d+)/i,
+    /totalTokens\D+(\d+)/i,
+    /tokens?[_\s-]*(?:used|consumed)\D+(\d+)/i,
+    /(?:used|consumed)\D+(\d+)\D+tokens?/i
+  ]);
+  const prompt = firstNumber(content, [/prompt[_\s-]*tokens?\D+(\d+)/i, /promptTokens\D+(\d+)/i, /input[_\s-]*tokens?\D+(\d+)/i, /inputTokens\D+(\d+)/i]);
+  const response = firstNumber(content, [/completion[_\s-]*tokens?\D+(\d+)/i, /completionTokens\D+(\d+)/i, /output[_\s-]*tokens?\D+(\d+)/i, /outputTokens\D+(\d+)/i, /response[_\s-]*tokens?\D+(\d+)/i]);
+  const credits = firstNumber(content, [/credits?[_\s-]*(?:used|consumed)?\D+(\d+(?:\.\d+)?)/i]);
+  const tokens = total || prompt + response;
+
+  if (tokens === 0 && credits === 0) {
+    return undefined;
+  }
+
+  return {
+    agentId: profile.id,
+    filePath,
+    tokens,
+    promptTokens: prompt,
+    responseTokens: response,
+    creditsUsed: credits || estimateCredits(tokens),
+    messages: tokens > 0 ? [usageFileMessage(profile.id, filePath, prompt, response, tokens, credits || estimateCredits(tokens), modifiedAt)] : [],
+    note: 'Read token usage from text file.',
+    readAt: Date.now()
+  };
+}
+
+function parseKeyValueUsageMessages(agentId: string, filePath: string, content: string, modifiedAt: number): MessageRecord[] {
+  return content
+    .split(/\r?\n/)
+    .map((line, index) => ({ line, index }))
+    .filter(({ line }) => /(?:totalTokens|totalTokenCount|inputTokens|inputTokenCount|outputTokens|outputTokenCount|promptTokens|promptTokenCount|completionTokens|completionTokenCount|candidatesTokenCount|responseTokens|responseTokenCount)\s*[:=]\s*\d+/i.test(line))
+    .map(({ line, index }) => {
+      const promptTokens = firstNumber(line, [
+        /inputTokens\s*[:=]\s*(\d+)/i,
+        /inputTokenCount\s*[:=]\s*(\d+)/i,
+        /promptTokens\s*[:=]\s*(\d+)/i,
+        /promptTokenCount\s*[:=]\s*(\d+)/i,
+        /prompt_tokens\s*[:=]\s*(\d+)/i,
+        /input_tokens\s*[:=]\s*(\d+)/i
+      ]);
+      const responseTokens = firstNumber(line, [
+        /outputTokens\s*[:=]\s*(\d+)/i,
+        /outputTokenCount\s*[:=]\s*(\d+)/i,
+        /completionTokens\s*[:=]\s*(\d+)/i,
+        /completionTokenCount\s*[:=]\s*(\d+)/i,
+        /completion_tokens\s*[:=]\s*(\d+)/i,
+        /candidatesTokenCount\s*[:=]\s*(\d+)/i,
+        /responseTokens\s*[:=]\s*(\d+)/i,
+        /responseTokenCount\s*[:=]\s*(\d+)/i
+      ]);
+      const totalTokens = firstNumber(line, [
+        /totalTokens\s*[:=]\s*(\d+)/i,
+        /totalTokenCount\s*[:=]\s*(\d+)/i,
+        /total_tokens\s*[:=]\s*(\d+)/i
+      ]) || promptTokens + responseTokens;
+      const creditsUsed = firstNumber(line, [
+        /credits(?:Used)?\s*[:=]\s*(\d+(?:\.\d+)?)/i,
+        /cost(?:Usd)?\s*[:=]\s*(\d+(?:\.\d+)?)/i
+      ]) || estimateCredits(totalTokens);
+      const feature = firstString(line, [/feature\s*[:=]\s*([^\s]+)/i, /event\s*[:=]\s*([^\s]+)/i]) || path.basename(filePath);
+      const modelName = firstString(line, [
+        /model\s*[:=]\s*([^\s,}]+)/i,
+        /modelName\s*[:=]\s*([^\s,}]+)/i,
+        /model_name\s*[:=]\s*([^\s,}]+)/i,
+        /modelId\s*[:=]\s*([^\s,}]+)/i
+      ]);
+      const createdAt = firstTimestamp(line) || modifiedAt + index;
+
+      return usageFileMessage(agentId, feature, promptTokens, responseTokens, totalTokens, creditsUsed, createdAt, modelName);
+    })
+    .filter((message) => message.totalTokens > 0 || message.creditsUsed > 0)
+    .slice(-500);
+}
+
+function parseAntigravityQueryMessages(agentId: string, filePath: string, content: string, modifiedAt: number): MessageRecord[] {
+  if (agentId !== 'antigravity') {
+    return [];
+  }
+
+  return content
+    .split(/\r?\n/)
+    .map((line, index) => ({ line, index }))
+    .filter(({ line }) => /(?:CloudCode\].*POST|URL:).*v1internal:(?:loadCodeAssist|streamGenerateContent|completeCode|generateContent)/i.test(line))
+    .map(({ line, index }) => {
+      const endpoint = firstString(line, [/v1internal:([A-Za-z]+)/i]) || 'Antigravity query';
+      const trace = firstString(line, [/traceId:\s*([a-f0-9]+)/i, /Trace:\s*(0x[a-f0-9]+)/i]);
+      const createdAt = firstTimestamp(line) || modifiedAt + index;
+
+      return usageFileMessage(
+        agentId,
+        trace ? `${endpoint} ${trace}` : endpoint,
+        0,
+        0,
+        0,
+        0,
+        createdAt,
+        'Antigravity request (model not logged)',
+        false
+      );
+    })
+    .slice(-500);
+}
+
+function buildUsageFileSignal(
+  profile: AgentProfile,
+  filePath: string,
+  rows: unknown[],
+  modifiedAt: number,
+  note: string
+): UsageFileSignal | undefined {
+  const matchingRows = rows.filter((row) => rowMatchesProfile(row, profile));
+  const usableRows = matchingRows.length > 0 ? matchingRows : rows;
+  const messages = usableRows
+    .map((row, index) => usageMessageFromObject(profile.id, filePath, row, modifiedAt + index))
+    .filter((message): message is MessageRecord => Boolean(message));
+  const tokenSummary = usableRows.reduce<Pick<UsageFileSignal, 'tokens' | 'promptTokens' | 'responseTokens' | 'creditsUsed'>>((summary, row) => {
+    const usage = usageNumbersFromObject(row);
+    return {
+      tokens: summary.tokens + usage.totalTokens,
+      promptTokens: summary.promptTokens + usage.promptTokens,
+      responseTokens: summary.responseTokens + usage.responseTokens,
+      creditsUsed: summary.creditsUsed + usage.creditsUsed
+    };
+  }, { tokens: 0, promptTokens: 0, responseTokens: 0, creditsUsed: 0 });
+
+  if (tokenSummary.tokens === 0 && tokenSummary.creditsUsed === 0) {
+    return undefined;
+  }
+
+  return {
+    agentId: profile.id,
+    filePath,
+    tokens: tokenSummary.tokens,
+    promptTokens: tokenSummary.promptTokens,
+    responseTokens: tokenSummary.responseTokens,
+    creditsUsed: tokenSummary.creditsUsed || estimateCredits(tokenSummary.tokens),
+    messages,
+    note,
+    readAt: Date.now()
+  };
+}
+
+function usageMessageFromObject(agentId: string, filePath: string, row: unknown, fallbackCreatedAt: number): MessageRecord | undefined {
+  const usage = usageNumbersFromObject(row);
+  const modelName = objectString(row, ['model', 'modelName', 'model_name', 'provider_model', 'providerModel']);
+
+  if (usage.totalTokens === 0 && usage.creditsUsed === 0) {
+    return undefined;
+  }
+
+  return usageFileMessage(
+    agentId,
+    objectString(row, ['message_id', 'messageId', 'id', 'request_id', 'requestId']) || path.basename(filePath),
+    usage.promptTokens,
+    usage.responseTokens,
+    usage.totalTokens,
+    usage.creditsUsed || estimateCredits(usage.totalTokens),
+    objectTime(row) || fallbackCreatedAt,
+    modelName
+  );
+}
+
+function usageFileMessage(
+  agentId: string,
+  note: string,
+  promptTokens: number,
+  responseTokens: number,
+  totalTokens: number,
+  creditsUsed: number,
+  createdAt: number,
+  modelName?: string,
+  tokensKnown = true,
+  content?: string,
+  userQuestion?: string,
+  agentThinking?: string,
+  agentResponse?: string
+): MessageRecord {
+  return {
+    id: `usage-file:${agentId}:${createdAt}:${note}`,
+    agentId,
+    promptTokens,
+    responseTokens,
+    totalTokens,
+    creditsUsed,
+    note,
+    content,
+    userQuestion,
+    agentThinking,
+    agentResponse,
+    modelName,
+    tokensKnown,
+    createdAt
+  };
+}
+
+function usageNumbersFromObject(row: unknown): Pick<MessageRecord, 'promptTokens' | 'responseTokens' | 'totalTokens' | 'creditsUsed'> {
+  const usage = objectValue(row, ['usage', 'usageMetadata', 'usage_metadata', 'token_usage', 'tokenUsage', 'tokens']) || row;
+  const promptTokens = objectNumber(usage, [
+    'prompt_tokens',
+    'promptTokens',
+    'promptTokenCount',
+    'input_tokens',
+    'inputTokens',
+    'inputTokenCount',
+    'cachedInputTokens',
+    'input',
+    'prompt'
+  ]);
+  const responseTokens = objectNumber(usage, [
+    'completion_tokens',
+    'completionTokens',
+    'completionTokenCount',
+    'output_tokens',
+    'outputTokens',
+    'outputTokenCount',
+    'response_tokens',
+    'responseTokens',
+    'responseTokenCount',
+    'candidatesTokenCount',
+    'reasoningOutputTokens',
+    'output',
+    'completion'
+  ]);
+  const totalTokens = objectNumber(usage, [
+    'total_tokens',
+    'totalTokens',
+    'totalTokenCount',
+    'tokens_used',
+    'tokensUsed',
+    'used_tokens',
+    'usedTokens',
+    'consumed_tokens',
+    'consumedTokens',
+    'total'
+  ])
+    || promptTokens + responseTokens;
+  const creditsUsed = objectNumber(row, ['credits_used', 'creditsUsed', 'credit_used', 'creditUsed', 'credits', 'cost', 'cost_usd', 'costUsd', 'costUSD']);
+
+  return {
+    promptTokens,
+    responseTokens,
+    totalTokens,
+    creditsUsed
+  };
+}
+
+function rowMatchesProfile(row: unknown, profile: AgentProfile): boolean {
+  const model = objectString(row, ['agent', 'agentId', 'agent_id', 'provider', 'model', 'modelName', 'model_name', 'source']);
+
+  if (!model) {
+    return false;
+  }
+
+  return profileMatches(profile, model);
+}
+
+function objectTime(row: unknown): number | undefined {
+  const value = objectString(row, ['created_at', 'createdAt', 'timestamp', 'time', 'date']);
+
+  if (!value) {
+    return undefined;
+  }
+
+  const parsed = Number(value);
+
+  if (Number.isFinite(parsed)) {
+    return parsed > 100000000000 ? parsed : parsed * 1000;
+  }
+
+  const dateMs = Date.parse(value);
+  return Number.isFinite(dateMs) ? dateMs : undefined;
+}
+
+function objectValue(row: unknown, keys: string[]): unknown {
+  if (!row || typeof row !== 'object') {
+    return undefined;
+  }
+
+  const record = row as Record<string, unknown>;
+
+  for (const key of keys) {
+    if (record[key] !== undefined) {
+      return record[key];
+    }
+  }
+
+  return undefined;
+}
+
+function objectNumber(row: unknown, keys: string[]): number {
+  const value = objectValue(row, keys);
+
+  if (typeof value === 'number' && Number.isFinite(value)) {
+    return value;
+  }
+
+  if (typeof value === 'string') {
+    const parsed = Number(value);
+    return Number.isFinite(parsed) ? parsed : 0;
+  }
+
+  return 0;
+}
+
+function objectString(row: unknown, keys: string[]): string | undefined {
+  const value = objectValue(row, keys);
+
+  if (typeof value === 'string') {
+    return value;
+  }
+
+  if (typeof value === 'number') {
+    return value.toString();
+  }
+
+  return undefined;
+}
+
+function firstNumber(content: string, patterns: RegExp[]): number {
+  for (const pattern of patterns) {
+    const match = content.match(pattern);
+
+    if (match?.[1]) {
+      const value = Number(match[1]);
+
+      if (Number.isFinite(value)) {
+        return value;
+      }
+    }
+  }
+
+  return 0;
+}
+
+function firstString(content: string, patterns: RegExp[]): string | undefined {
+  for (const pattern of patterns) {
+    const match = content.match(pattern);
+
+    if (match?.[1]) {
+      return match[1];
+    }
+  }
+
+  return undefined;
+}
+
+function firstTimestamp(content: string): number | undefined {
+  const match = content.match(/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{3}/);
+
+  if (!match) {
+    return undefined;
+  }
+
+  const parsed = Date.parse(match[0].replace(' ', 'T'));
+  return Number.isFinite(parsed) ? parsed : undefined;
+}
+
+function estimateCredits(tokens: number): number {
+  const config = vscode.workspace.getConfiguration('agentInspector');
+  const creditsPerThousandTokens = config.get<number>('creditsPerThousandTokens', 0);
+  return (tokens / 1000) * Math.max(0, creditsPerThousandTokens);
+}
+
+function getPermissionSnapshot(includeOpenDocuments: boolean, hasUsageFiles: boolean, hasLocalStatusApi = false): PermissionSnapshot {
+  return {
+    workspaceRead: true,
+    documentTextRead: includeOpenDocuments,
+    terminalNamesRead: true,
+    networkAccess: hasLocalStatusApi,
+    persistentStorage: hasUsageFiles,
+    privateProviderTelemetry: hasLocalStatusApi
+  };
+}
+
+function getOpenDocumentDetails(): AgentDetail[] {
+  const visibleUris = new Set(vscode.window.visibleTextEditors.map((editor) => editor.document.uri.toString()));
+
+  return vscode.workspace.textDocuments
+    .filter((document) => document.uri.scheme === 'file' || document.uri.scheme === 'untitled')
+    .filter((document) => !document.isClosed)
+    .map((document) => {
+      const visible = visibleUris.has(document.uri.toString());
+      const label = document.fileName ? vscode.workspace.asRelativePath(document.fileName) : document.uri.toString();
+
+      return {
+        label,
+        tokens: estimateTokens(document.getText()),
+        note: visible ? 'Visible editor context' : 'Open editor context'
+      };
+    })
+    .filter((detail) => detail.tokens > 0)
+    .sort((a, b) => b.tokens - a.tokens)
+    .slice(0, 24);
+}
+
+function estimateManualSessionTokens(agentId: string): number {
+  const session = manualSessions.get(agentId);
+
+  if (!session) {
+    return 0;
+  }
+
+  const minutes = Math.max(1, Math.round((Date.now() - session.createdAt) / 60000));
+  return minutes * 75;
+}
+
+function estimateTokens(text: string): number {
+  const config = vscode.workspace.getConfiguration('agentInspector');
+  const charactersPerToken = config.get<number>('charactersPerToken', 4);
+  return Math.ceil(text.length / Math.max(1, charactersPerToken));
+}
+
+function renderDashboard(snapshots: AgentSnapshot[]): string {
+  const activeSnapshots = snapshots.filter((agent) => agent.isActive);
+  const totalUsed = activeSnapshots.reduce((sum, agent) => sum + agent.usedTokens, 0);
+  const totalRemaining = activeSnapshots.reduce((sum, agent) => sum + agent.remainingTokens, 0);
+  const totalCredits = activeSnapshots.reduce((sum, agent) => sum + agent.creditsUsed, 0);
+  const updatedAt = new Date().toLocaleString();
+  const messageDetails = getDashboardMessageDetails(snapshots);
+
+  return `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Agent Inspector</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #0e1016;
+      --panel: #171a22;
+      --panel-2: #1f2430;
+      --text: #f2f4f8;
+      --muted: #a7afbf;
+      --soft: #d6dbea;
+      --line: #2d3340;
+      --green: #55c48b;
+      --yellow: #e4b64b;
+      --red: #ee6b6e;
+    }
+
+    * {
+      box-sizing: border-box;
+    }
+
+    body {
+      margin: 0;
+      font-family: var(--vscode-font-family), system-ui, sans-serif;
+      background:
+        radial-gradient(circle at top left, rgba(101, 214, 173, 0.14), transparent 34rem),
+        radial-gradient(circle at top right, rgba(122, 168, 255, 0.12), transparent 32rem),
+        var(--bg);
+      color: var(--text);
+    }
+
+    main {
+      max-width: 1280px;
+      margin: 0 auto;
+      padding: 18px;
+    }
+
+    header {
+      display: flex;
+      justify-content: space-between;
+      gap: 16px;
+      align-items: flex-end;
+      padding-bottom: 14px;
+      border-bottom: 1px solid var(--line);
+    }
+
+    .actions {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: flex-end;
+      gap: 8px;
+    }
+
+    button {
+      appearance: none;
+      border: 1px solid color-mix(in srgb, var(--accent, #65d6ad), var(--line) 42%);
+      border-radius: 8px;
+      background: color-mix(in srgb, var(--accent, #65d6ad), #171a22 80%);
+      color: var(--text);
+      cursor: pointer;
+      font: inherit;
+      font-size: 12px;
+      min-height: 28px;
+      padding: 0 10px;
+    }
+
+    button:hover {
+      background: color-mix(in srgb, var(--accent, #65d6ad), #242a36 68%);
+    }
+
+    h1 {
+      margin: 0 0 8px;
+      font-size: 24px;
+      font-weight: 720;
+      letter-spacing: 0;
+    }
+
+    .subtle {
+      color: var(--muted);
+      font-size: 12px;
+      line-height: 1.35;
+    }
+
+    .summary {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 8px;
+      margin: 14px 0;
+    }
+
+    .metric,
+    .agent {
+      background: var(--panel);
+      border: 1px solid var(--line);
+      border-radius: 8px;
+    }
+
+    .metric {
+      padding: 10px 12px;
+      position: relative;
+      overflow: hidden;
+    }
+
+    .metric::before {
+      content: "";
+      position: absolute;
+      inset: 0;
+      border-top: 3px solid var(--metric-accent, #65d6ad);
+      opacity: 0.9;
+    }
+
+    .metric-label {
+      color: var(--muted);
+      font-size: 10px;
+      text-transform: uppercase;
+    }
+
+    .metric-value {
+      margin-top: 6px;
+      font-size: 18px;
+      font-weight: 700;
+    }
+
+    .agents {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 10px;
+      align-items: start;
+    }
+
+    .agent {
+      overflow: hidden;
+      border-color: color-mix(in srgb, var(--accent), var(--line) 64%);
+      box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.04);
+      display: flex;
+      flex-direction: column;
+      max-height: min(560px, calc(100vh - 150px));
+      min-width: 0;
+    }
+
+    .agent-head {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) minmax(118px, auto);
+      gap: 10px;
+      padding: 10px 12px;
+      background:
+        linear-gradient(135deg, color-mix(in srgb, var(--accent), transparent 82%), transparent),
+        var(--panel-2);
+      flex: 0 0 auto;
+      min-width: 0;
+    }
+
+    .agent-body {
+      overflow-y: auto;
+      overflow-x: hidden;
+      min-height: 0;
+      scrollbar-gutter: stable;
+    }
+
+    .agent-name {
+      font-size: 15px;
+      font-weight: 700;
+      margin-bottom: 5px;
+      overflow-wrap: anywhere;
+    }
+
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      height: 24px;
+      padding: 0 7px;
+      border-radius: 999px;
+      background: color-mix(in srgb, var(--accent, #65d6ad), #273140 72%);
+      color: var(--soft);
+      font-size: 10px;
+      text-transform: uppercase;
+      white-space: nowrap;
+    }
+
+    .agent-title {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 6px;
+      margin-bottom: 5px;
+    }
+
+    .usage {
+      text-align: right;
+      min-width: 118px;
+      overflow-wrap: anywhere;
+    }
+
+    .usage strong {
+      display: block;
+      font-size: 14px;
+    }
+
+    .bar {
+      height: 7px;
+      background: #2c3038;
+      overflow: hidden;
+    }
+
+    .bar-fill {
+      height: 100%;
+      background: var(--accent);
+      width: var(--value);
+      min-width: 2px;
+    }
+
+    .bar-fill.warn {
+      background: var(--yellow);
+    }
+
+    .bar-fill.hot {
+      background: var(--red);
+    }
+
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      table-layout: fixed;
+    }
+
+    .explain {
+      padding: 9px 12px;
+      border-top: 1px solid var(--line);
+      color: var(--soft);
+      font-size: 12px;
+      line-height: 1.35;
+      background: rgba(255, 255, 255, 0.02);
+      overflow-wrap: anywhere;
+    }
+
+    .token-strip {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 1px;
+      background: var(--line);
+      border-top: 1px solid var(--line);
+    }
+
+    .token-cell {
+      background: var(--panel);
+      padding: 8px 10px;
+      min-width: 0;
+    }
+
+    .token-label {
+      color: var(--muted);
+      font-size: 9px;
+      text-transform: uppercase;
+      margin-bottom: 4px;
+    }
+
+    .token-value {
+      font-size: 14px;
+      font-weight: 720;
+      color: var(--text);
+      overflow-wrap: anywhere;
+    }
+
+    .token-value.clock {
+      display: grid;
+      gap: 2px;
+      line-height: 1.2;
+    }
+
+    .token-value.clock small {
+      color: var(--muted);
+      font-size: 10px;
+      font-weight: 500;
+    }
+
+    .privacy-grid,
+    .model-list,
+    .message-list {
+      display: grid;
+      gap: 6px;
+      padding: 8px 10px;
+      border-top: 1px solid var(--line);
+      background: rgba(255, 255, 255, 0.015);
+    }
+
+    .model-list {
+      overflow-x: auto;
+      overscroll-behavior-x: contain;
+      scrollbar-gutter: stable;
+    }
+
+    .privacy-grid {
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+    }
+
+    .pill {
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      padding: 7px 8px;
+      background: rgba(255, 255, 255, 0.025);
+      min-width: 0;
+    }
+
+    .pill-label {
+      color: var(--muted);
+      font-size: 9px;
+      text-transform: uppercase;
+      margin-bottom: 4px;
+    }
+
+    .pill-value {
+      color: var(--soft);
+      font-size: 12px;
+      overflow-wrap: anywhere;
+      min-width: 0;
+    }
+
+    .message-row {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) minmax(0, 45%);
+      gap: 10px;
+      align-items: center;
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      padding: 8px;
+      background: rgba(255, 255, 255, 0.025);
+      min-width: 0;
+    }
+
+    .model-row {
+      display: grid;
+      grid-template-columns: minmax(170px, 1.45fr) repeat(5, minmax(96px, 0.85fr));
+      gap: 8px;
+      align-items: center;
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      padding: 8px;
+      background: rgba(255, 255, 255, 0.025);
+      min-width: 760px;
+    }
+
+    th,
+    td {
+      padding: 8px 10px;
+      border-top: 1px solid var(--line);
+      text-align: left;
+      font-size: 12px;
+      vertical-align: top;
+      overflow-wrap: anywhere;
+      word-break: break-word;
+    }
+
+    th {
+      color: var(--muted);
+      font-weight: 600;
+    }
+
+    td:last-child,
+    th:last-child {
+      text-align: right;
+      white-space: normal;
+    }
+
+    .empty {
+      padding: 54px 20px;
+      text-align: center;
+      color: var(--muted);
+      border: 1px dashed var(--line);
+      border-radius: 8px;
+    }
+
+    .message-row.clickable {
+      cursor: pointer;
+    }
+
+    .message-row.clickable:hover {
+      border-color: color-mix(in srgb, var(--accent, #65d6ad), var(--line) 30%);
+      background: rgba(255, 255, 255, 0.045);
+    }
+
+    .modal-backdrop {
+      position: fixed;
+      inset: 0;
+      display: none;
+      place-items: center;
+      padding: 18px;
+      background: rgba(5, 7, 10, 0.72);
+      z-index: 20;
+    }
+
+    .modal-backdrop.open {
+      display: grid;
+    }
+
+    .modal {
+      width: min(760px, 100%);
+      max-height: min(720px, calc(100vh - 36px));
+      display: flex;
+      flex-direction: column;
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      background: var(--panel);
+      box-shadow: 0 18px 50px rgba(0, 0, 0, 0.38);
+      overflow: hidden;
+    }
+
+    .modal-head {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 12px 14px;
+      background: var(--panel-2);
+      border-bottom: 1px solid var(--line);
+    }
+
+    .modal-title {
+      font-size: 15px;
+      font-weight: 700;
+      overflow-wrap: anywhere;
+    }
+
+    .modal-body {
+      padding: 12px 14px;
+      overflow: auto;
+      display: grid;
+      gap: 10px;
+    }
+
+    .modal-content {
+      margin: 0;
+      padding: 12px;
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      background: rgba(255, 255, 255, 0.025);
+      color: var(--soft);
+      font-family: var(--vscode-editor-font-family), ui-monospace, monospace;
+      font-size: 12px;
+      line-height: 1.45;
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+    }
+
+    @media (max-width: 720px) {
+      main {
+        padding: 18px;
+      }
+
+      .agent {
+        max-height: min(720px, calc(100vh - 150px));
+      }
+
+      header,
+      .agent-head {
+        grid-template-columns: 1fr;
+        display: grid;
+      }
+
+      .actions {
+        justify-content: flex-start;
+      }
+
+      .summary {
+        grid-template-columns: 1fr;
+      }
+
+      .agents {
+        grid-template-columns: 1fr;
+      }
+
+      .usage {
+        text-align: left;
+        min-width: 0;
+      }
+
+      .token-strip {
+        grid-template-columns: 1fr;
+      }
+
+      .privacy-grid,
+      .message-row {
+        grid-template-columns: 1fr;
+      }
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <header>
+      <div>
+        <h1>Agent Inspector</h1>
+        <div class="subtle">Token usage for agents detected in this IDE. Updated ${escapeHtml(updatedAt)}.</div>
+      </div>
+      <div class="actions">
+        <button type="button" style="--accent: #65d6ad" data-command="refresh">Refresh</button>
+        <button type="button" style="--accent: #7aa8ff" data-command="recordMessage">Record message</button>
+        <button type="button" style="--accent: #ff9f6e" data-command="resetUsage">Reset</button>
+        <div class="badge" style="--accent: #65d6ad">${activeSnapshots.length} active / ${snapshots.length} shown</div>
+      </div>
+    </header>
+
+    <section class="summary">
+      <div class="metric" style="--metric-accent: #65d6ad">
+        <div class="metric-label">Used tokens</div>
+        <div class="metric-value">${formatTokenCount(totalUsed)}</div>
+      </div>
+      <div class="metric" style="--metric-accent: #7aa8ff">
+        <div class="metric-label">Remaining tokens</div>
+        <div class="metric-value">${formatTokenCount(totalRemaining)}</div>
+      </div>
+      <div class="metric" style="--metric-accent: #ff9f6e">
+        <div class="metric-label">Active agents</div>
+        <div class="metric-value">${activeSnapshots.length}</div>
+      </div>
+      <div class="metric" style="--metric-accent: #c084fc">
+        <div class="metric-label">Credits used</div>
+        <div class="metric-value">${formatCreditCount(totalCredits)}</div>
+      </div>
+    </section>
+
+    <section class="agents">
+      ${snapshots.length === 0 ? '<div class="empty">No matching agent extensions, terminals, manual sessions, or usage logs detected in this IDE.</div>' : snapshots.map(renderAgent).join('')}
+    </section>
+  </main>
+  <div class="modal-backdrop" id="messageModal" role="dialog" aria-modal="true" aria-labelledby="messageModalTitle">
+    <div class="modal">
+      <div class="modal-head">
+        <div>
+          <div class="modal-title" id="messageModalTitle">Message details</div>
+          <div class="subtle" id="messageModalMeta"></div>
+        </div>
+        <button type="button" id="messageModalClose" aria-label="Close">Close</button>
+      </div>
+      <div class="modal-body">
+        <div class="privacy-grid" id="messageModalStats"></div>
+        <pre class="modal-content" id="messageModalContent"></pre>
+      </div>
+    </div>
+  </div>
+  <script>
+    const vscode = acquireVsCodeApi();
+    const messageDetails = ${jsonForScript(messageDetails)};
+    const savedState = vscode.getState() || {};
+    const setSavedState = (patch) => {
+      vscode.setState({ ...(vscode.getState() || {}), ...patch });
+    };
+    const saveScrollState = () => {
+      setSavedState({
+        scrollY: window.scrollY,
+        cardScroll: Array.from(document.querySelectorAll('.agent-body')).map((body) => body.scrollTop)
+      });
+    };
+    let activePing = 0;
+    const markUserActive = () => {
+      const now = Date.now();
+      if (now - activePing > 1500) {
+        activePing = now;
+        vscode.postMessage({ command: 'userActive' });
+      }
+    };
+    document.querySelectorAll('[data-command]').forEach((button) => {
+      button.addEventListener('click', () => {
+        vscode.postMessage({ command: button.getAttribute('data-command') });
+      });
+    });
+    const modal = document.getElementById('messageModal');
+    const modalTitle = document.getElementById('messageModalTitle');
+    const modalMeta = document.getElementById('messageModalMeta');
+    const modalStats = document.getElementById('messageModalStats');
+    const modalContent = document.getElementById('messageModalContent');
+    const closeModal = () => {
+      modal.classList.remove('open');
+      setSavedState({ openMessageId: undefined });
+      vscode.postMessage({ command: 'modalClosed' });
+    };
+    document.getElementById('messageModalClose').addEventListener('click', closeModal);
+    modal.addEventListener('click', (event) => {
+      if (event.target === modal) closeModal();
+    });
+    window.addEventListener('keydown', (event) => {
+      if (event.key === 'Escape') closeModal();
+    });
+    document.querySelectorAll('[data-message-id]').forEach((row) => {
+      const open = () => {
+        const messageId = row.getAttribute('data-message-id');
+        const detail = messageDetails[messageId];
+        if (!detail) return;
+        markUserActive();
+        saveScrollState();
+        modalTitle.textContent = detail.title;
+        modalMeta.textContent = detail.meta;
+        modalStats.replaceChildren(...detail.stats.map((item) => {
+          const pill = document.createElement('div');
+          const label = document.createElement('div');
+          const value = document.createElement('div');
+          pill.className = 'pill';
+          label.className = 'pill-label';
+          value.className = 'pill-value';
+          label.textContent = item.label;
+          value.textContent = item.value;
+          pill.append(label, value);
+          return pill;
+        }));
+        modalContent.textContent = detail.content || 'No source message text was exposed for this row.';
+        modal.classList.add('open');
+        setSavedState({ openMessageId: messageId });
+        vscode.postMessage({ command: 'modalOpen' });
+      };
+      row.addEventListener('click', open);
+      row.addEventListener('keydown', (event) => {
+        if (event.key === 'Enter' || event.key === ' ') {
+          event.preventDefault();
+          open();
+        }
+      });
+    });
+    let scrollSaveTimer;
+    window.addEventListener('scroll', () => {
+      markUserActive();
+      clearTimeout(scrollSaveTimer);
+      scrollSaveTimer = setTimeout(saveScrollState, 120);
+    }, { passive: true });
+    document.querySelectorAll('.agent-body').forEach((body) => {
+      body.addEventListener('scroll', () => {
+        markUserActive();
+        clearTimeout(scrollSaveTimer);
+        scrollSaveTimer = setTimeout(saveScrollState, 120);
+      }, { passive: true });
+    });
+    document.addEventListener('pointerdown', markUserActive);
+    requestAnimationFrame(() => {
+      if (Array.isArray(savedState.cardScroll)) {
+        document.querySelectorAll('.agent-body').forEach((body, index) => {
+          body.scrollTop = savedState.cardScroll[index] || 0;
+        });
+      }
+      if (typeof savedState.scrollY === 'number') {
+        window.scrollTo(0, savedState.scrollY);
+      }
+      if (savedState.openMessageId) {
+        const row = document.querySelector('[data-message-id="' + CSS.escape(savedState.openMessageId) + '"]');
+        if (row) {
+          row.click();
+        }
+      }
+    });
+  </script>
+</body>
+</html>`;
+}
+
+function renderAgent(agent: AgentSnapshot): string {
+  const fillClass = agent.contextUsedPercent >= 85 ? 'hot' : agent.contextUsedPercent >= 65 ? 'warn' : '';
+  const statusLabel = agent.source === 'editor' ? 'estimated' : agent.isActive ? 'active' : 'idle';
+  const presenceLabel = agent.isInstalled ? 'installed' : 'not detected';
+  const quotaUsedLabel = agent.quotaUsedPercentage !== undefined ? `${Math.round(agent.quotaUsedPercentage)}%` : 'Not exposed';
+  const quotaLeftLabel = agent.quotaRemainingPercentage !== undefined ? `${Math.round(agent.quotaRemainingPercentage)}%` : 'Not exposed';
+  const rows = agent.details.map((detail) => `
+    <tr>
+      <td>${escapeHtml(detail.label)}</td>
+      <td>${escapeHtml(detail.note)}</td>
+      <td>${formatTokenCount(detail.tokens)}</td>
+    </tr>
+  `).join('');
+
+  return `
+    <article class="agent" style="--accent: ${agent.accent}">
+      <div class="agent-head">
+        <div>
+          <div class="agent-title">
+            <div class="agent-name">${escapeHtml(agent.name)}</div>
+            <div class="badge">${statusLabel}</div>
+            <div class="badge">${presenceLabel}</div>
+          </div>
+          <div class="subtle">${escapeHtml(agent.modelHint)} · ${escapeHtml(agent.source)} signal · refreshed ${escapeHtml(agent.lastUpdated)}</div>
+        </div>
+        <div class="usage">
+          <strong>${agent.contextUsedPercent}% context used</strong>
+          <span class="subtle">${formatTokenCount(agent.remainingTokens)} left of ${formatTokenCount(agent.contextWindow)}</span>
+        </div>
+      </div>
+      <div class="agent-body">
+      <div class="bar" aria-label="${agent.contextUsedPercent}% context used">
+        <div class="bar-fill ${fillClass}" style="--value: ${agent.contextUsedPercent}%"></div>
+      </div>
+      <div class="token-strip">
+        <div class="token-cell">
+          <div class="token-label">Context used</div>
+          <div class="token-value">${agent.contextUsedPercent}%</div>
+        </div>
+        <div class="token-cell">
+          <div class="token-label">Context pressure</div>
+          <div class="token-value">${formatTokenCount(agent.contextPressureTokens)}</div>
+        </div>
+        <div class="token-cell">
+          <div class="token-label">Context left</div>
+          <div class="token-value">${formatTokenCount(agent.remainingTokens)}</div>
+        </div>
+        <div class="token-cell">
+          <div class="token-label">Context window</div>
+          <div class="token-value">${formatTokenCount(agent.contextWindow)}</div>
+        </div>
+      </div>
+      <div class="token-strip">
+        <div class="token-cell">
+          <div class="token-label">Total consumed</div>
+          <div class="token-value">${formatTokenCount(agent.usedTokens)}</div>
+        </div>
+        <div class="token-cell">
+          <div class="token-label">Context estimate</div>
+          <div class="token-value">${formatTokenCount(agent.observedTokens)}</div>
+        </div>
+        <div class="token-cell">
+          <div class="token-label">Message tokens</div>
+          <div class="token-value">${formatTokenCount(agent.messageTokens)}</div>
+        </div>
+        <div class="token-cell">
+          <div class="token-label">Credits used</div>
+          <div class="token-value">${formatCreditCount(agent.creditsUsed)}</div>
+        </div>
+      </div>
+      <div class="token-strip">
+        <div class="token-cell">
+          <div class="token-label">Rate limit used</div>
+          <div class="token-value">${renderRateLimitUsed(agent)}</div>
+        </div>
+        <div class="token-cell">
+          <div class="token-label">Rate reset</div>
+          <div class="token-value clock">${renderRateLimitClock(agent)}</div>
+        </div>
+        <div class="token-cell">
+          <div class="token-label">Quota used</div>
+          <div class="token-value">${escapeHtml(quotaUsedLabel)}</div>
+        </div>
+        <div class="token-cell">
+          <div class="token-label">Quota left</div>
+          <div class="token-value">${escapeHtml(quotaLeftLabel)}</div>
+        </div>
+      </div>
+      <div class="explain">${escapeHtml(agent.explanation)}</div>
+      <div class="explain">${agent.isInstalled ? `Detected extension host presence: ${escapeHtml(agent.installedExtensions.join(', '))}` : 'No matching installed extension was reported by this editor extension host.'}</div>
+      ${renderModels(agent.models)}
+      ${renderDiagnostics(agent.diagnostics)}
+      ${renderPermissions(agent.permissions)}
+      ${renderMessages(agent.messages)}
+      <table>
+        <thead>
+          <tr>
+            <th>Where this came from</th>
+            <th>Why it counts</th>
+            <th>Tokens</th>
+          </tr>
+        </thead>
+        <tbody>
+          ${rows || '<tr><td colspan="3">No open editor context captured for this agent.</td></tr>'}
+        </tbody>
+      </table>
+      </div>
+    </article>
+  `;
+}
+
+function renderModels(models: ModelBreakdown[]): string {
+  if (models.length === 0) {
+    return `
+      <div class="model-list">
+        <div class="pill">
+          <div class="pill-label">Models</div>
+          <div class="pill-value">No model-specific records or configured Antigravity models found for this provider.</div>
+        </div>
+      </div>
+    `;
+  }
+
+  return `
+    <div class="model-list" aria-label="Model usage">
+      ${models.map((model) => `
+        <div class="model-row">
+          <div>
+            <div class="pill-label">${escapeHtml(model.source)}</div>
+            <div class="pill-value">${escapeHtml(model.name)}</div>
+          </div>
+          <div class="pill-value">${model.quotaRemainingPercentage !== undefined ? `${Math.round(100 - model.quotaRemainingPercentage)}% quota used` : `${formatTokenCount(model.tokens)} used`}</div>
+          <div class="pill-value">${model.quotaRemainingPercentage !== undefined ? `${Math.round(model.quotaRemainingPercentage)}% left` : `${formatTokenCount(model.promptTokens)} in`}</div>
+          <div class="pill-value">${model.quotaResetAt ? `reset ${escapeHtml(formatResetCountdown(Date.parse(model.quotaResetAt)))}` : `${formatTokenCount(model.responseTokens)} out`}</div>
+          <div class="pill-value">${model.messages} queries${model.unknownTokenMessages > 0 ? `, ${model.unknownTokenMessages} unknown` : ''}</div>
+          <div class="pill-value">${formatModelUsageScope(model)}</div>
+        </div>
+      `).join('')}
+    </div>
+  `;
+}
+
+function renderRateLimitUsed(agent: AgentSnapshot): string {
+  if (agent.rateLimitUsedPercent === undefined) {
+    return '<span>Not exposed</span>';
+  }
+
+  return `<span>${Math.round(agent.rateLimitUsedPercent)}%</span><small>${escapeHtml(agent.rateLimitLabel || 'Rate limit')}</small>`;
+}
+
+function renderRateLimitClock(agent: AgentSnapshot): string {
+  if (!agent.rateLimitResetAt) {
+    return '<span>Not exposed</span><small>local source unavailable</small>';
+  }
+
+  return `<span>${escapeHtml(formatResetCountdown(agent.rateLimitResetAt))}</span><small>${escapeHtml(agent.rateLimitLabel || 'Rate limit')} · ${escapeHtml(new Date(agent.rateLimitResetAt).toLocaleTimeString())}</small>`;
+}
+
+function renderDiagnostics(diagnostics: SourceDiagnostic[]): string {
+  return `
+    <div class="model-list" aria-label="Source diagnostics">
+      ${diagnostics.map((diagnostic) => `
+        <div class="message-row">
+          <div>
+            <div class="pill-label">${escapeHtml(diagnostic.status)}</div>
+            <div class="pill-value">${escapeHtml(diagnostic.label)}</div>
+          </div>
+          <div class="pill-value">${escapeHtml(diagnostic.note)}</div>
+        </div>
+      `).join('')}
+    </div>
+  `;
+}
+
+function formatModelUsageScope(model: ModelBreakdown): string {
+  if (model.quotaRemainingPercentage !== undefined) {
+    return `${model.percentUsed}% quota`;
+  }
+
+  if (model.tokens > model.contextWindow) {
+    return 'cumulative total';
+  }
+
+  return `${model.percentUsed}% of ${formatTokenCount(model.contextWindow)}`;
+}
+
+function renderPermissions(permissions: PermissionSnapshot): string {
+  const rows = [
+    ['Workspace read', permissions.workspaceRead ? 'Granted by VS Code workspace access' : 'Not granted'],
+    ['Open documents', permissions.documentTextRead ? 'Granted, used for estimates' : 'Off in settings'],
+    ['Terminal names', permissions.terminalNamesRead ? 'Granted, names only' : 'Not granted'],
+    ['Network', permissions.networkAccess ? 'Used' : 'Not used'],
+    ['Persistent storage', permissions.persistentStorage ? 'Used' : 'Not used'],
+    ['Private provider telemetry', permissions.privateProviderTelemetry ? 'Available' : 'Not available']
+  ];
+
+  return `
+    <div class="privacy-grid" aria-label="Privacy and permissions">
+      ${rows.map(([label, value]) => `
+        <div class="pill">
+          <div class="pill-label">${escapeHtml(label)}</div>
+          <div class="pill-value">${escapeHtml(value)}</div>
+        </div>
+      `).join('')}
+    </div>
+  `;
+}
+
+function renderMessages(messages: MessageRecord[]): string {
+  if (messages.length === 0) {
+    return `
+      <div class="message-list">
+        <div class="pill">
+          <div class="pill-label">Message-specific usage</div>
+          <div class="pill-value">No manual message token entries recorded for this agent.</div>
+        </div>
+      </div>
+    `;
+  }
+
+  return `
+    <div class="message-list" aria-label="Message token usage">
+      ${messages.slice(0, 8).map((message) => `
+        <div class="message-row clickable" role="button" tabindex="0" data-message-id="${escapeHtml(message.id)}" title="Open message details">
+          <div>
+            <div class="pill-label">${escapeHtml(new Date(message.createdAt).toLocaleTimeString())}${message.modelName ? ` · ${escapeHtml(message.modelName)}` : ''}</div>
+            <div class="pill-value">${escapeHtml(message.note)}</div>
+          </div>
+          <div class="pill-value">${message.tokensKnown ? `${formatTokenCount(message.promptTokens)} in + ${formatTokenCount(message.responseTokens)} out · ${formatTokenCount(message.totalTokens)} total · ${formatCreditCount(message.creditsUsed)}` : 'tokens not exposed'}</div>
+        </div>
+      `).join('')}
+    </div>
+  `;
+}
+
+function getDashboardMessageDetails(snapshots: AgentSnapshot[]): Record<string, {
+  title: string;
+  meta: string;
+  content: string;
+  stats: Array<{ label: string; value: string }>;
+}> {
+  const details: Record<string, {
+    title: string;
+    meta: string;
+    content: string;
+    stats: Array<{ label: string; value: string }>;
+  }> = {};
+
+  for (const agent of snapshots) {
+    for (const message of agent.messages.slice(0, 24)) {
+      details[message.id] = {
+        title: message.note,
+        meta: `${agent.name}${message.modelName ? ` · ${message.modelName}` : ''} · ${new Date(message.createdAt).toLocaleString()}`,
+        content: formatMessageDetailContent(message),
+        stats: [
+          { label: 'Agent', value: agent.name },
+          { label: 'Input', value: formatTokenCount(message.promptTokens) },
+          { label: 'Output', value: formatTokenCount(message.responseTokens) },
+          { label: 'Total', value: formatTokenCount(message.totalTokens) },
+          { label: 'Credits', value: formatCreditCount(message.creditsUsed) },
+          { label: 'Tokens', value: message.tokensKnown ? 'Exact' : 'Not exposed' }
+        ]
+      };
+    }
+  }
+
+  return details;
+}
+
+function formatMessageDetailContent(message: MessageRecord): string {
+  const sections = [
+    ['User question', message.userQuestion || message.content],
+    ['Agent thinking', message.agentThinking],
+    ['Agent response', message.agentResponse],
+    ['Raw note', message.note]
+  ]
+    .filter(([, value]) => Boolean(value))
+    .map(([label, value]) => `## ${label}\n${value}`);
+
+  return sections.length > 0
+    ? sections.join('\n\n')
+    : 'No source message text was exposed for this row.';
+}
+
+function jsonForScript(value: unknown): string {
+  return JSON.stringify(value)
+    .replace(/</g, '\\u003c')
+    .replace(/>/g, '\\u003e')
+    .replace(/&/g, '\\u0026')
+    .replace(/\u2028/g, '\\u2028')
+    .replace(/\u2029/g, '\\u2029');
+}
+
+function formatTokenCount(value: number): string {
+  if (value >= 1000000) {
+    return `${(value / 1000000).toFixed(1)}M`;
+  }
+
+  if (value >= 1000) {
+    return `${(value / 1000).toFixed(1)}k`;
+  }
+
+  return value.toString();
+}
+
+function formatCreditCount(value: number): string {
+  if (value === 0) {
+    return '0';
+  }
+
+  if (value < 0.01) {
+    return value.toFixed(4);
+  }
+
+  return value.toFixed(2);
+}
+
+function formatResetTime(value: string): string {
+  const date = new Date(value);
+
+  if (Number.isNaN(date.getTime())) {
+    return value;
+  }
+
+  return date.toLocaleString();
+}
+
+function formatResetCountdown(value: number): string {
+  if (!Number.isFinite(value)) {
+    return 'Unknown';
+  }
+
+  const diffMs = value - Date.now();
+
+  if (diffMs <= 0) {
+    return 'Ready';
+  }
+
+  const totalMinutes = Math.ceil(diffMs / 60000);
+
+  if (totalMinutes < 60) {
+    return `${totalMinutes}m`;
+  }
+
+  const hours = Math.floor(totalMinutes / 60);
+  const minutes = totalMinutes % 60;
+
+  if (hours < 24) {
+    return minutes === 0 ? `${hours}h` : `${hours}h ${minutes}m`;
+  }
+
+  const days = Math.floor(hours / 24);
+  const remainingHours = hours % 24;
+  return remainingHours === 0 ? `${days}d` : `${days}d ${remainingHours}h`;
+}
+
+function escapeHtml(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#039;');
+}

@@ -1,0 +1,277 @@
+{
+  "name": "agent-inspector",
+  "displayName": "Agent Inspector",
+  "description": "Track estimated token usage and remaining context for active coding agents in VS Code-compatible editors.",
+  "version": "0.0.1",
+  "publisher": "agent-inspector",
+  "license": "MIT",
+  "engines": {
+    "vscode": "^1.92.0"
+  },
+  "categories": [
+    "Other",
+    "Visualization"
+  ],
+  "keywords": [
+    "agent",
+    "tokens",
+    "ai",
+    "codex",
+    "copilot",
+    "antigravity",
+    "open-vsx"
+  ],
+  "activationEvents": [
+    "onStartupFinished",
+    "onCommand:agentInspector.showDashboard",
+    "onCommand:agentInspector.refresh",
+    "onCommand:agentInspector.startSession",
+    "onCommand:agentInspector.stopSession",
+    "onCommand:agentInspector.recordMessage",
+    "onCommand:agentInspector.resetUsage"
+  ],
+  "main": "./dist/extension.js",
+  "contributes": {
+    "commands": [
+      {
+        "command": "agentInspector.showDashboard",
+        "title": "Agent Inspector: Show Token Dashboard",
+        "category": "Agent Inspector"
+      },
+      {
+        "command": "agentInspector.refresh",
+        "title": "Agent Inspector: Refresh Token Usage",
+        "category": "Agent Inspector"
+      },
+      {
+        "command": "agentInspector.startSession",
+        "title": "Agent Inspector: Start Agent Session",
+        "category": "Agent Inspector"
+      },
+      {
+        "command": "agentInspector.stopSession",
+        "title": "Agent Inspector: Stop Agent Session",
+        "category": "Agent Inspector"
+      },
+      {
+        "command": "agentInspector.recordMessage",
+        "title": "Agent Inspector: Record Message Tokens",
+        "category": "Agent Inspector"
+      },
+      {
+        "command": "agentInspector.resetUsage",
+        "title": "Agent Inspector: Reset Token Counters",
+        "category": "Agent Inspector"
+      }
+    ],
+    "configuration": {
+      "title": "Agent Inspector",
+      "properties": {
+        "agentInspector.defaultContextWindow": {
+          "type": "number",
+          "default": 128000,
+          "minimum": 1000,
+          "description": "Default context window, in tokens, used to calculate remaining context per agent."
+        },
+        "agentInspector.charactersPerToken": {
+          "type": "number",
+          "default": 4,
+          "minimum": 1,
+          "description": "Approximate characters per token for local estimation."
+        },
+        "agentInspector.agentTerminalKeywords": {
+          "type": "array",
+          "default": [
+            "agent",
+            "codex",
+            "copilot",
+            "claude",
+            "aider",
+            "gemini",
+            "gpt-oss",
+            "gpt oss",
+            "ollama",
+            "llama",
+            "qwen",
+            "mistral",
+            "cursor",
+            "antigravity"
+          ],
+          "items": {
+            "type": "string"
+          },
+          "description": "Terminal name keywords used to detect active agent sessions."
+        },
+        "agentInspector.includeOpenDocuments": {
+          "type": "boolean",
+          "default": true,
+          "description": "Include currently open text documents when estimating context usage."
+        },
+        "agentInspector.showUninstalledAgents": {
+          "type": "boolean",
+          "default": false,
+          "description": "Show known agent profiles even when the current IDE has not detected a matching installed extension, terminal, manual session, or usage log."
+        },
+        "agentInspector.showWorkspaceEstimateForInstalledAgents": {
+          "type": "boolean",
+          "default": true,
+          "description": "Show open-editor workspace context estimates for detected/installed agents when provider-specific telemetry is not available."
+        },
+        "agentInspector.autoRefreshSeconds": {
+          "type": "number",
+          "default": 5,
+          "minimum": 0,
+          "description": "Automatically refresh token estimates every N seconds. Set to 0 to disable timer-based refresh."
+        },
+        "agentInspector.autoDiscoverAntigravityLogs": {
+          "type": "boolean",
+          "default": true,
+          "description": "Automatically read known local Antigravity/Codex log files that contain token usage lines, when accessible."
+        },
+        "agentInspector.autoDiscoverCodexSessions": {
+          "type": "boolean",
+          "default": true,
+          "description": "Automatically read Codex session JSONL files from ~/.codex/sessions for exact cumulative token usage, per-query last-token usage, context window, and rate-limit metadata."
+        },
+        "agentInspector.autoDiscoverAntigravityStatusApi": {
+          "type": "boolean",
+          "default": true,
+          "description": "Automatically connect to Antigravity's local language server User Status API to read exact model quota remaining/reset metadata."
+        },
+        "agentInspector.antigravityStatusApiPath": {
+          "type": "string",
+          "default": "/exa.language_server_pb.LanguageServerService/GetUserStatus",
+          "description": "Local Antigravity gRPC-Web JSON endpoint used for User Status quota metadata."
+        },
+        "agentInspector.antigravityModels": {
+          "type": "array",
+          "default": [
+            {
+              "agentId": "gemini",
+              "name": "Gemini 3.1",
+              "contextWindow": 1000000
+            },
+            {
+              "agentId": "gemini",
+              "name": "Gemini 3 Flash",
+              "contextWindow": 1000000
+            },
+            {
+              "agentId": "claude",
+              "name": "Claude Sonnet",
+              "contextWindow": 200000
+            },
+            {
+              "agentId": "claude",
+              "name": "Claude Opus",
+              "contextWindow": 200000
+            },
+            {
+              "agentId": "gpt-oss",
+              "name": "GPT-OSS",
+              "contextWindow": 128000
+            }
+          ],
+          "description": "Known Antigravity model options to show under detected providers when exact token telemetry is not available.",
+          "items": {
+            "type": "object",
+            "properties": {
+              "agentId": {
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              },
+              "contextWindow": {
+                "type": "number"
+              }
+            },
+            "required": [
+              "agentId",
+              "name"
+            ]
+          }
+        },
+        "agentInspector.trackMessageHistory": {
+          "type": "boolean",
+          "default": true,
+          "description": "Keep manually recorded message token and credit estimates in memory for the current extension session."
+        },
+        "agentInspector.creditsPerThousandTokens": {
+          "type": "number",
+          "default": 0,
+          "minimum": 0,
+          "description": "Optional estimated credits consumed per 1,000 tokens for manually recorded messages. Set to 0 to show token-only accounting."
+        },
+        "agentInspector.usageFiles": {
+          "type": "array",
+          "default": [],
+          "description": "Optional local token usage files to read. Add objects like {\"agentId\":\"codex\",\"filePath\":\"/path/to/usage.jsonl\",\"format\":\"auto\"}. Supports json, jsonl, and text token summaries.",
+          "items": {
+            "type": "object",
+            "properties": {
+              "agentId": {
+                "type": "string",
+                "description": "Agent profile id, such as codex, claude, gemini, gpt-oss, copilot, cursor, aider, or antigravity."
+              },
+              "filePath": {
+                "type": "string",
+                "description": "Absolute path, or a path using ${workspaceFolder} or ${home}."
+              },
+              "format": {
+                "type": "string",
+                "enum": [
+                  "auto",
+                  "json",
+                  "jsonl",
+                  "text"
+                ],
+                "default": "auto"
+              }
+            },
+            "required": [
+              "agentId",
+              "filePath"
+            ]
+          }
+        }
+      }
+    },
+    "menus": {
+      "commandPalette": [
+        {
+          "command": "agentInspector.showDashboard"
+        },
+        {
+          "command": "agentInspector.refresh"
+        },
+        {
+          "command": "agentInspector.startSession"
+        },
+        {
+          "command": "agentInspector.stopSession"
+        },
+        {
+          "command": "agentInspector.recordMessage"
+        },
+        {
+          "command": "agentInspector.resetUsage"
+        }
+      ]
+    }
+  },
+  "scripts": {
+    "compile": "tsc -p ./",
+    "watch": "tsc -watch -p ./",
+    "package": "vsce package",
+    "package:ovsx": "vsce package",
+    "publish:ovsx": "ovsx publish agent-inspector-0.0.1.vsix"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "@types/vscode": "^1.92.0",
+    "@vscode/vsce": "^3.2.1",
+    "ovsx": "^0.10.0",
+    "typescript": "^5.8.3"
+  }
+}

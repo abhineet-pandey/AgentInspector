@@ -21,8 +21,7 @@ export async function guardedCloudCall(
       payloadBytes: redactResult.redactedLength,
       redactions: redactResult.redactions.reduce((acc, r) => acc + r.count, 0),
       blocked: true,
-      reason: domainCheck.reason,
-      payloadPreview: redactResult.text.slice(0, 1000)
+      reason: domainCheck.reason
     });
     appendMessageAuditEntry(context, {
       timestamp: new Date().toISOString(),
@@ -51,8 +50,7 @@ export async function guardedCloudCall(
         payloadBytes: redactResult.redactedLength,
         redactions: redactResult.redactions.reduce((acc, r) => acc + r.count, 0),
         blocked: true,
-        reason: "Privacy mode blocked request",
-        payloadPreview: redactResult.text.slice(0, 1000)
+        reason: "Privacy mode blocked request"
       });
       appendMessageAuditEntry(context, {
         timestamp: new Date().toISOString(),
@@ -91,8 +89,7 @@ export async function guardedCloudCall(
     provider: "cloud",
     payloadBytes: body.length,
     redactions: redactResult.redactions.reduce((acc, r) => acc + r.count, 0),
-    blocked: false,
-    payloadPreview: body.slice(0, 1000)
+    blocked: false
   });
   appendMessageAuditEntry(context, {
     timestamp: new Date().toISOString(),

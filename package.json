@@ -237,6 +237,11 @@
           "default": true,
           "description": "Show open-editor workspace context estimates for detected/installed agents when provider-specific telemetry is not available."
         },
+        "agentInspector.openDashboardOnStartup": {
+          "type": "boolean",
+          "default": true,
+          "description": "Open the Agent Inspector dashboard automatically when the extension activates."
+        },
         "agentInspector.autoRefreshSeconds": {
           "type": "number",
           "default": 5,
@@ -380,9 +385,9 @@
             "type": "string"
           },
           "default": [
-            "(?i)api[_-]?key\\s*[:=]\\s*[A-Za-z0-9_\\-]{12,}",
-            "(?i)secret\\s*[:=]\\s*[A-Za-z0-9_\\-]{8,}",
-            "(?i)token\\s*[:=]\\s*[A-Za-z0-9_\\-]{8,}",
+            "(?:api[_-]?key)\\s*[:=]\\s*[A-Za-z0-9_\\-]{12,}",
+            "secret\\s*[:=]\\s*[A-Za-z0-9_\\-]{8,}",
+            "token\\s*[:=]\\s*[A-Za-z0-9_\\-]{8,}",
             "-----BEGIN (RSA|OPENSSH|EC|DSA) PRIVATE KEY-----"
           ],
           "description": "Regex patterns scrubbed before any network AI request."

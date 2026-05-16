@@ -214,7 +214,7 @@ export function activateTrustLayer(context: vscode.ExtensionContext): void {
       if (!name) return;
       const pattern = await vscode.window.showInputBox({
         title: "Regex pattern",
-        placeHolder: "(?i)password\\s*[:=]\\s*['\\\"].+['\\\"]"
+        placeHolder: "password\\s*[:=]\\s*['\\\"].+['\\\"]"
       });
       if (!pattern) return;
       const severity = await vscode.window.showQuickPick(["high", "medium", "low"], { title: "Severity" });
@@ -963,7 +963,7 @@ function customRuleFormatGuide(): string {
     "```json",
     "{",
     '  "name": "Detect Hardcoded Password",',
-    '  "pattern": "(?i)password\\\\s*[:=]\\\\s*[\\\\"\\\'][^\\\\"\\\']+[\\\\"\\\']"', 
+    '  "pattern": "password\\\\s*[:=]\\\\s*[\\\\"\\\'][^\\\\"\\\']+[\\\\"\\\']"',
     '  "severity": "high",',
     '  "category": "Secrets",',
     '  "target": "both"',
@@ -976,7 +976,7 @@ function customRuleFormatGuide(): string {
     "[",
     "  {",
     '    "name": "Detect Hardcoded Password",',
-    '    "pattern": "(?i)password\\\\s*[:=]\\\\s*[\\\\"\\\'][^\\\\"\\\']+[\\\\"\\\']"', 
+    '    "pattern": "password\\\\s*[:=]\\\\s*[\\\\"\\\'][^\\\\"\\\']+[\\\\"\\\']"',
     '    "severity": "high",',
     '    "category": "Secrets",',
     '    "target": "both"',

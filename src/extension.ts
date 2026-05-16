@@ -337,6 +337,7 @@ const AGENT_PROFILES: AgentProfile[] = [
 let statusBar: vscode.StatusBarItem;
 let dashboard: vscode.WebviewPanel | undefined;
 let refreshTimer: NodeJS.Timeout | undefined;
+let refreshDebounce: NodeJS.Timeout | undefined;
 let dashboardModalOpen = false;
 let dashboardUserActiveUntil = 0;
 let extensionContext: vscode.ExtensionContext;
@@ -356,20 +357,24 @@ export function activate(context: vscode.ExtensionContext): void {
     vscode.commands.registerCommand('agentInspector.stopSession', () => stopManualSession()),
     vscode.commands.registerCommand('agentInspector.recordMessage', () => recordMessageUsage()),
     vscode.commands.registerCommand('agentInspector.resetUsage', () => resetUsageCounters()),
-    vscode.window.onDidChangeActiveTextEditor(() => void refreshDashboard()),
-    vscode.workspace.onDidChangeTextDocument(() => void refreshDashboard()),
-    vscode.window.onDidOpenTerminal(() => void refreshDashboard()),
-    vscode.window.onDidCloseTerminal(() => void refreshDashboard()),
+    vscode.window.onDidChangeActiveTextEditor(() => scheduleRefresh()),
+    vscode.workspace.onDidChangeTextDocument(() => scheduleRefresh()),
+    vscode.window.onDidOpenTerminal(() => scheduleRefresh()),
+    vscode.window.onDidCloseTerminal(() => scheduleRefresh()),
     vscode.workspace.onDidChangeConfiguration((event) => {
       if (event.affectsConfiguration('agentInspector')) {
         configureAutoRefresh(context);
-        void refreshDashboard();
+        scheduleRefresh(0);
       }
     })
   );
 
   configureAutoRefresh(context);
-  showDashboard(context);
+  if (vscode.workspace.getConfiguration('agentInspector').get<boolean>('openDashboardOnStartup', true)) {
+    showDashboard(context);
+  } else {
+    scheduleRefresh(0);
+  }
 }
 
 export function deactivate(): void {
@@ -378,6 +383,11 @@ export function deactivate(): void {
   if (refreshTimer) {
     clearInterval(refreshTimer);
     refreshTimer = undefined;
+  }
+
+  if (refreshDebounce) {
+    clearTimeout(refreshDebounce);
+    refreshDebounce = undefined;
   }
 
   statusBar.dispose();
@@ -562,6 +572,17 @@ function configureAutoRefresh(context: vscode.ExtensionContext): void {
       }
     }
   });
+}
+
+function scheduleRefresh(delay = 250): void {
+  if (refreshDebounce) {
+    clearTimeout(refreshDebounce);
+  }
+
+  refreshDebounce = setTimeout(() => {
+    refreshDebounce = undefined;
+    void refreshDashboard();
+  }, delay);
 }
 
 function showDashboard(context: vscode.ExtensionContext): void {

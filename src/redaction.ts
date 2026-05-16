@@ -5,10 +5,8 @@ export function redactText(input: string, patterns: string[]): RedactionResult {
   const redactions: Array<{ pattern: string; count: number }> = [];
 
   for (const pattern of patterns) {
-    let regex: RegExp;
-    try {
-      regex = new RegExp(pattern, "g");
-    } catch {
+    const regex = compileRedactionPattern(pattern);
+    if (!regex) {
       continue;
     }
 
@@ -29,4 +27,15 @@ export function redactText(input: string, patterns: string[]): RedactionResult {
     redactions,
     text: output
   };
+}
+
+function compileRedactionPattern(pattern: string): RegExp | undefined {
+  try {
+    const inlineCaseInsensitive = pattern.startsWith("(?i)");
+    const source = inlineCaseInsensitive ? pattern.slice(4) : pattern;
+    const flags = inlineCaseInsensitive ? "gi" : "g";
+    return new RegExp(source, flags);
+  } catch {
+    return undefined;
+  }
 }

@@ -1,10 +1,18 @@
 {
   "name": "agent-inspector",
   "displayName": "Agent Inspector",
-  "description": "Track estimated token usage and remaining context for active coding agents in VS Code-compatible editors.",
+  "description": "Monitor AI coding agent context, visible files, token usage, and trust signals in VS Code-compatible editors.",
   "version": "0.0.1",
   "publisher": "agent-inspector",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/abhineet-pandey/AgentInspector.git"
+  },
+  "homepage": "https://github.com/abhineet-pandey/AgentInspector#readme",
+  "bugs": {
+    "url": "https://github.com/abhineet-pandey/AgentInspector/issues"
+  },
   "engines": {
     "vscode": "^1.92.0"
   },
@@ -19,7 +27,10 @@
     "codex",
     "copilot",
     "antigravity",
-    "open-vsx"
+    "open-vsx",
+    "security",
+    "privacy",
+    "trust"
   ],
   "activationEvents": [
     "onStartupFinished",
@@ -28,7 +39,23 @@
     "onCommand:agentInspector.startSession",
     "onCommand:agentInspector.stopSession",
     "onCommand:agentInspector.recordMessage",
-    "onCommand:agentInspector.resetUsage"
+    "onCommand:agentInspector.resetUsage",
+    "onView:aiTrustLayer.sidebar",
+    "onCommand:aiTrustLayer.openDashboard",
+    "onCommand:aiTrustLayer.analyzeExtensions",
+    "onCommand:aiTrustLayer.scanProjectFolder",
+    "onCommand:aiTrustLayer.scanProjectFile",
+    "onCommand:aiTrustLayer.configureProjectExclusions",
+    "onCommand:aiTrustLayer.manageCustomRules",
+    "onCommand:aiTrustLayer.exportCustomRules",
+    "onCommand:aiTrustLayer.exportDefaultCustomRules",
+    "onCommand:aiTrustLayer.importCustomRules",
+    "onCommand:aiTrustLayer.runSafeAgent",
+    "onCommand:aiTrustLayer.rollbackLastEdit",
+    "onCommand:aiTrustLayer.configureScope",
+    "onCommand:aiTrustLayer.openOutboundDataLog",
+    "onCommand:aiTrustLayer.openCurrentRules",
+    "onCommand:aiTrustLayer.showCustomRuleFormat"
   ],
   "main": "./dist/extension.js",
   "contributes": {
@@ -62,8 +89,101 @@
         "command": "agentInspector.resetUsage",
         "title": "Agent Inspector: Reset Token Counters",
         "category": "Agent Inspector"
+      },
+      {
+        "command": "aiTrustLayer.openDashboard",
+        "title": "Agent Inspector: Open Security Dashboard",
+        "category": "Agent Inspector"
+      },
+      {
+        "command": "aiTrustLayer.analyzeExtensions",
+        "title": "Agent Inspector: Analyze Installed Extensions",
+        "category": "Agent Inspector"
+      },
+      {
+        "command": "aiTrustLayer.runSafeAgent",
+        "title": "Agent Inspector: Run Safe Agent Edit",
+        "category": "Agent Inspector"
+      },
+      {
+        "command": "aiTrustLayer.rollbackLastEdit",
+        "title": "Agent Inspector: Roll Back Last AI Edit",
+        "category": "Agent Inspector"
+      },
+      {
+        "command": "aiTrustLayer.configureScope",
+        "title": "Agent Inspector: Configure Scope Locks",
+        "category": "Agent Inspector"
+      },
+      {
+        "command": "aiTrustLayer.scanProjectFolder",
+        "title": "Agent Inspector: Scan Project Folder",
+        "category": "Agent Inspector"
+      },
+      {
+        "command": "aiTrustLayer.scanProjectFile",
+        "title": "Agent Inspector: Scan Project File",
+        "category": "Agent Inspector"
+      },
+      {
+        "command": "aiTrustLayer.configureProjectExclusions",
+        "title": "Agent Inspector: Configure Project Scan Exclusions",
+        "category": "Agent Inspector"
+      },
+      {
+        "command": "aiTrustLayer.manageCustomRules",
+        "title": "Agent Inspector: Manage Custom Security Rules",
+        "category": "Agent Inspector"
+      },
+      {
+        "command": "aiTrustLayer.exportCustomRules",
+        "title": "Agent Inspector: Export Custom Security Rules",
+        "category": "Agent Inspector"
+      },
+      {
+        "command": "aiTrustLayer.exportDefaultCustomRules",
+        "title": "Agent Inspector: Export Default Custom Security Rules",
+        "category": "Agent Inspector"
+      },
+      {
+        "command": "aiTrustLayer.importCustomRules",
+        "title": "Agent Inspector: Import Custom Security Rules",
+        "category": "Agent Inspector"
+      },
+      {
+        "command": "aiTrustLayer.openOutboundDataLog",
+        "title": "Agent Inspector: Open Outbound Data Log",
+        "category": "Agent Inspector"
+      },
+      {
+        "command": "aiTrustLayer.openCurrentRules",
+        "title": "Agent Inspector: View Current Applied Custom Rules",
+        "category": "Agent Inspector"
+      },
+      {
+        "command": "aiTrustLayer.showCustomRuleFormat",
+        "title": "Agent Inspector: Show Custom Rule Format Guide",
+        "category": "Agent Inspector"
       }
     ],
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "aiTrustLayer",
+          "title": "Agent Inspector",
+          "icon": "media/shield.svg"
+        }
+      ]
+    },
+    "views": {
+      "aiTrustLayer": [
+        {
+          "id": "aiTrustLayer.sidebar",
+          "name": "Inspector Dashboard",
+          "type": "webview"
+        }
+      ]
+    },
     "configuration": {
       "title": "Agent Inspector",
       "properties": {
@@ -121,7 +241,7 @@
           "type": "number",
           "default": 5,
           "minimum": 0,
-          "description": "Automatically refresh token estimates every N seconds. Set to 0 to disable timer-based refresh."
+          "description": "Automatically refresh token estimates every N seconds. Set this to 0 to disable timer-based refresh."
         },
         "agentInspector.autoDiscoverAntigravityLogs": {
           "type": "boolean",
@@ -136,7 +256,7 @@
         "agentInspector.autoDiscoverAntigravityStatusApi": {
           "type": "boolean",
           "default": true,
-          "description": "Automatically connect to Antigravity's local language server User Status API to read exact model quota remaining/reset metadata."
+          "description": "Automatically connect to Antigravity's local language server User Status API to read exact model quota and reset metadata."
         },
         "agentInspector.antigravityStatusApiPath": {
           "type": "string",
@@ -206,7 +326,7 @@
         "agentInspector.usageFiles": {
           "type": "array",
           "default": [],
-          "description": "Optional local token usage files to read. Add objects like {\"agentId\":\"codex\",\"filePath\":\"/path/to/usage.jsonl\",\"format\":\"auto\"}. Supports json, jsonl, and text token summaries.",
+          "description": "Optional local token usage files to read. Add objects like {\"agentId\":\"codex\",\"filePath\":\"/path/to/usage.jsonl\",\"format\":\"auto\"}. Supports JSON, JSONL, and text token summaries.",
           "items": {
             "type": "object",
             "properties": {
@@ -234,6 +354,117 @@
               "filePath"
             ]
           }
+        },
+        "aiTrustLayer.domainAllowlist": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "description": "Only these domains are allowed for cloud AI calls. When empty, all domains are allowed unless they are denylisted."
+        },
+        "aiTrustLayer.domainDenylist": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [
+            "pastebin.com",
+            "ngrok.io"
+          ],
+          "description": "Domains blocked for outbound AI calls."
+        },
+        "aiTrustLayer.redactionPatterns": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [
+            "(?i)api[_-]?key\\s*[:=]\\s*[A-Za-z0-9_\\-]{12,}",
+            "(?i)secret\\s*[:=]\\s*[A-Za-z0-9_\\-]{8,}",
+            "(?i)token\\s*[:=]\\s*[A-Za-z0-9_\\-]{8,}",
+            "-----BEGIN (RSA|OPENSSH|EC|DSA) PRIVATE KEY-----"
+          ],
+          "description": "Regex patterns scrubbed before any network AI request."
+        },
+        "aiTrustLayer.privacyMode": {
+          "type": "boolean",
+          "default": true,
+          "description": "When enabled, cloud requests are blocked unless explicitly approved per request."
+        },
+        "aiTrustLayer.defaultModelProvider": {
+          "type": "string",
+          "enum": [
+            "local",
+            "cloud"
+          ],
+          "default": "local",
+          "description": "Default model provider for Safe Agent mode."
+        },
+        "aiTrustLayer.cloudEndpoint": {
+          "type": "string",
+          "default": "https://api.openai.com/v1/responses",
+          "description": "Cloud AI endpoint used when provider is cloud."
+        },
+        "aiTrustLayer.maxScanFilesPerExtension": {
+          "type": "number",
+          "default": 120,
+          "description": "Maximum files scanned per installed extension for risk signals."
+        },
+        "aiTrustLayer.maxProjectScanFiles": {
+          "type": "number",
+          "default": 3000,
+          "description": "Maximum files scanned in a project folder analysis."
+        },
+        "aiTrustLayer.projectScanExclusions": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "description": "Absolute paths excluded from project scans (can be combined with UI exclusions)."
+        },
+        "aiTrustLayer.customSecurityRules": {
+          "type": "array",
+          "default": [],
+          "description": "User-defined regex rules for security analysis.",
+          "items": {
+            "type": "object",
+            "required": [
+              "name",
+              "pattern",
+              "severity",
+              "category",
+              "target"
+            ],
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "pattern": {
+                "type": "string"
+              },
+              "severity": {
+                "type": "string",
+                "enum": [
+                  "high",
+                  "medium",
+                  "low"
+                ]
+              },
+              "category": {
+                "type": "string"
+              },
+              "target": {
+                "type": "string",
+                "enum": [
+                  "project",
+                  "extension",
+                  "both"
+                ]
+              }
+            }
+          }
         }
       }
     },
@@ -256,6 +487,39 @@
         },
         {
           "command": "agentInspector.resetUsage"
+        },
+        {
+          "command": "aiTrustLayer.openDashboard"
+        },
+        {
+          "command": "aiTrustLayer.analyzeExtensions"
+        },
+        {
+          "command": "aiTrustLayer.runSafeAgent"
+        },
+        {
+          "command": "aiTrustLayer.rollbackLastEdit"
+        },
+        {
+          "command": "aiTrustLayer.configureScope"
+        },
+        {
+          "command": "aiTrustLayer.scanProjectFolder"
+        },
+        {
+          "command": "aiTrustLayer.scanProjectFile"
+        },
+        {
+          "command": "aiTrustLayer.configureProjectExclusions"
+        },
+        {
+          "command": "aiTrustLayer.manageCustomRules"
+        },
+        {
+          "command": "aiTrustLayer.openOutboundDataLog"
+        },
+        {
+          "command": "aiTrustLayer.openCurrentRules"
         }
       ]
     }

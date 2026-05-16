@@ -6,6 +6,8 @@ import * as path from 'path';
 import { exec } from 'child_process';
 import { promisify } from 'util';
 import * as vscode from 'vscode';
+import { activateTrustLayer, deactivateTrustLayer, renderTrustLayerTab } from './trustLayer';
+import { getPolicy } from './policy';
 
 const execAsync = promisify(exec);
 
@@ -49,6 +51,7 @@ interface AgentSnapshot {
   rateLimitResetAt?: number;
   resetAt?: number;
   permissions: PermissionSnapshot;
+  access: ModelAccessTelemetry;
   messages: MessageRecord[];
   models: ModelBreakdown[];
   diagnostics: SourceDiagnostic[];
@@ -203,6 +206,7 @@ interface ModelBreakdown {
   quotaResetAt?: string;
   recentMessages: MessageRecord[];
   source: string;
+  access: ModelAccessTelemetry;
 }
 
 interface PermissionSnapshot {
@@ -214,7 +218,32 @@ interface PermissionSnapshot {
   privateProviderTelemetry: boolean;
 }
 
+interface VisibleFileAccess {
+  label: string;
+  filePath: string;
+  tokens: number;
+  visible: boolean;
+  scheme: string;
+}
+
+interface ModelAccessTelemetry {
+  folders: string[];
+  files: VisibleFileAccess[];
+  visibilityMode: 'open-documents' | 'disabled';
+  note: string;
+}
+
 type PrivacyRisk = 'safe' | 'sensitive' | 'danger';
+type ExposureStatus = 'local-only' | 'provider-cloud-possible' | 'provider-cloud-confirmed' | 'not-observable';
+
+interface PrivacyFinding {
+  label: string;
+  definition: string;
+  source: string;
+  evidence: string;
+  exposure: ExposureStatus;
+  risk: PrivacyRisk;
+}
 
 const manualSessions = new Map<string, { name: string; createdAt: number }>();
 const resetMarkers = new Map<string, number>();
@@ -310,8 +339,12 @@ let dashboard: vscode.WebviewPanel | undefined;
 let refreshTimer: NodeJS.Timeout | undefined;
 let dashboardModalOpen = false;
 let dashboardUserActiveUntil = 0;
+let extensionContext: vscode.ExtensionContext;
 
 export function activate(context: vscode.ExtensionContext): void {
+  extensionContext = context;
+  activateTrustLayer(context);
+
   statusBar = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 98);
   statusBar.command = 'agentInspector.showDashboard';
   context.subscriptions.push(statusBar);
@@ -336,10 +369,12 @@ export function activate(context: vscode.ExtensionContext): void {
   );
 
   configureAutoRefresh(context);
-  void refreshDashboard();
+  showDashboard(context);
 }
 
 export function deactivate(): void {
+  deactivateTrustLayer();
+
   if (refreshTimer) {
     clearInterval(refreshTimer);
     refreshTimer = undefined;
@@ -557,6 +592,10 @@ function showDashboard(context: vscode.ExtensionContext): void {
         void refreshDashboard(true);
       }
 
+      if (message.command?.startsWith('aiTrustLayer.')) {
+        void vscode.commands.executeCommand(message.command).then(() => refreshDashboard(true));
+      }
+
       if (message.command === 'modalOpen') {
         dashboardModalOpen = true;
       }
@@ -590,7 +629,7 @@ async function refreshDashboard(forceWebview = false): Promise<void> {
   const userIsReading = dashboardModalOpen || Date.now() < dashboardUserActiveUntil;
 
   if (dashboard && (forceWebview || !userIsReading)) {
-    dashboard.webview.html = renderDashboard(snapshots);
+    dashboard.webview.html = renderDashboard(snapshots, renderTrustLayerTab(extensionContext));
   }
 }
 
@@ -605,9 +644,10 @@ function updateStatusBar(snapshots: AgentSnapshot[]): void {
   const totalUsed = activeSnapshots.reduce((sum, agent) => sum + agent.contextPressureTokens, 0);
   const totalRemaining = activeSnapshots.reduce((sum, agent) => sum + agent.remainingTokens, 0);
   const remainingPercent = Math.round((totalRemaining / Math.max(1, totalUsed + totalRemaining)) * 100);
-  statusBar.text = `$(symbol-field) ${batteryGlyph(remainingPercent)} ${remainingPercent}% context`;
+  statusBar.text = `$(circle-filled) Agent Inspector ${remainingPercent}%`;
+  statusBar.color = contextReserveColor(remainingPercent);
   statusBar.tooltip = [
-    `Agent Inspector context battery: ${remainingPercent}% context left`,
+    `Agent Inspector: ${remainingPercent}% context left`,
     ...activeSnapshots.map((agent) => {
       const context = `${agent.name}: ${agent.contextUsedPercent}% context used, ${formatTokenCount(agent.remainingTokens)} left`;
       const rate = agent.rateLimitUsedPercent !== undefined
@@ -622,28 +662,16 @@ function updateStatusBar(snapshots: AgentSnapshot[]): void {
   statusBar.show();
 }
 
-function batteryGlyph(remainingPercent: number): string {
-  if (remainingPercent >= 80) {
-    return '[█████]';
-  }
-
-  if (remainingPercent >= 60) {
-    return '[████ ]';
-  }
-
-  if (remainingPercent >= 40) {
-    return '[███  ]';
+function contextReserveColor(remainingPercent: number): string {
+  if (remainingPercent >= 50) {
+    return '#55c48b';
   }
 
   if (remainingPercent >= 20) {
-    return '[██   ]';
+    return '#e4b64b';
   }
 
-  if (remainingPercent > 0) {
-    return '[█    ]';
-  }
-
-  return '[     ]';
+  return '#ee6b6e';
 }
 
 function getAgentSnapshots(): AgentSnapshot[] {
@@ -653,6 +681,7 @@ function getAgentSnapshots(): AgentSnapshot[] {
   const showWorkspaceEstimateForInstalledAgents = config.get<boolean>('showWorkspaceEstimateForInstalledAgents', true);
 
   const details = includeOpenDocuments ? getOpenDocumentDetails() : [];
+  const accessTelemetry = getModelAccessTelemetry(includeOpenDocuments);
   const sharedTokens = details.reduce((sum, detail) => sum + detail.tokens, 0);
   const terminalAgents = getTerminalAgents();
   const manualAgents = getManualAgents();
@@ -687,7 +716,7 @@ function getAgentSnapshots(): AgentSnapshot[] {
     const manualMessages = getMessageRecords(profile.id, resetAt);
     const usageMessages = getUsageFileMessages(matchedUsageFiles, resetAt);
     const messages = [...manualMessages, ...usageMessages].sort((a, b) => b.createdAt - a.createdAt);
-    const models = getModelBreakdown(profile, messages, configuredAntigravityModels, matchedStatusSignals);
+    const models = getModelBreakdown(profile, messages, configuredAntigravityModels, matchedStatusSignals, accessTelemetry);
     const manualMessageTokens = manualMessages.reduce((sum, message) => sum + message.totalTokens, 0);
     const messageTokens = messages.reduce((sum, message) => sum + message.totalTokens, 0);
     const fileTokens = matchedUsageFiles.reduce((sum, signal) => sum + signal.tokens, 0);
@@ -736,6 +765,7 @@ function getAgentSnapshots(): AgentSnapshot[] {
       rateLimitResetAt: rateLimit?.resetAt,
       resetAt,
       permissions,
+      access: accessTelemetry,
       messages,
       models,
       diagnostics: getSourceDiagnostics(profile, matchedUsageFiles, matchedExtensions, models, matchedStatusSignals),
@@ -1058,7 +1088,8 @@ function getModelBreakdown(
   profile: AgentProfile,
   messages: MessageRecord[],
   configuredModels = getConfiguredModels(profile),
-  statusSignals: AntigravityStatusSignal[] = []
+  statusSignals: AntigravityStatusSignal[] = [],
+  access = getModelAccessTelemetry(vscode.workspace.getConfiguration('agentInspector').get<boolean>('includeOpenDocuments', true))
 ): ModelBreakdown[] {
   const byName = new Map<string, ModelBreakdown>();
 
@@ -1076,7 +1107,8 @@ function getModelBreakdown(
       quotaRemainingPercentage: signal.remainingPercentage,
       quotaResetAt: signal.resetAt,
       recentMessages: [],
-      source: 'Exact Antigravity quota from local User Status API; token totals are not exposed.'
+      source: 'Exact Antigravity quota from the local User Status API; token totals are not exposed.',
+      access
     });
   }
 
@@ -1096,7 +1128,8 @@ function getModelBreakdown(
       messages: 0,
       unknownTokenMessages: 0,
       recentMessages: [],
-      source: 'Available in Antigravity; exact token telemetry not found in accessible local metadata.'
+      source: 'Available in Antigravity; exact token telemetry was not found in accessible local metadata.',
+      access
     });
   }
 
@@ -1113,7 +1146,8 @@ function getModelBreakdown(
       messages: 0,
       unknownTokenMessages: 0,
       recentMessages: [],
-      source: 'Usage log or manual message telemetry.'
+      source: 'Usage log or manual message telemetry.',
+      access
     };
 
     existing.tokens += message.totalTokens;
@@ -2497,6 +2531,43 @@ function getOpenDocumentDetails(): AgentDetail[] {
     .slice(0, 24);
 }
 
+function getModelAccessTelemetry(includeOpenDocuments: boolean): ModelAccessTelemetry {
+  const folders = (vscode.workspace.workspaceFolders || [])
+    .map((folder) => folder.uri.fsPath || folder.uri.toString())
+    .filter(Boolean);
+
+  if (!includeOpenDocuments) {
+    return {
+      folders,
+      files: [],
+      visibilityMode: 'disabled',
+      note: 'Open-document text estimates are disabled. Workspace folders are listed, but no file text is read for context estimates.'
+    };
+  }
+
+  const visibleUris = new Set(vscode.window.visibleTextEditors.map((editor) => editor.document.uri.toString()));
+  const files = vscode.workspace.textDocuments
+    .filter((document) => document.uri.scheme === 'file' || document.uri.scheme === 'untitled')
+    .filter((document) => !document.isClosed)
+    .map((document) => ({
+      label: document.fileName ? vscode.workspace.asRelativePath(document.fileName) : document.uri.toString(),
+      filePath: document.uri.scheme === 'file' ? document.uri.fsPath : document.uri.toString(),
+      tokens: estimateTokens(document.getText()),
+      visible: visibleUris.has(document.uri.toString()),
+      scheme: document.uri.scheme
+    }))
+    .filter((file) => file.tokens > 0)
+    .sort((a, b) => Number(b.visible) - Number(a.visible) || b.tokens - a.tokens)
+    .slice(0, 40);
+
+  return {
+    folders,
+    files,
+    visibilityMode: 'open-documents',
+    note: 'This lists the workspace folders and open editor documents Agent Inspector can see locally. It is the estimated context visible to a model session, not proof that a provider sent every file remotely.'
+  };
+}
+
 function estimateManualSessionTokens(agentId: string): number {
   const session = manualSessions.get(agentId);
 
@@ -2514,7 +2585,7 @@ function estimateTokens(text: string): number {
   return Math.ceil(text.length / Math.max(1, charactersPerToken));
 }
 
-function renderDashboard(snapshots: AgentSnapshot[]): string {
+function renderDashboard(snapshots: AgentSnapshot[], trustLayerHtml: string): string {
   const activeSnapshots = snapshots.filter((agent) => agent.isActive);
   const totalUsed = activeSnapshots.reduce((sum, agent) => sum + agent.contextPressureTokens, 0);
   const totalRemaining = activeSnapshots.reduce((sum, agent) => sum + agent.remainingTokens, 0);
@@ -2791,6 +2862,51 @@ function renderDashboard(snapshots: AgentSnapshot[]): string {
       overflow-wrap: anywhere;
     }
 
+    .module {
+      border-top: 1px solid var(--line);
+      background: rgba(255, 255, 255, 0.012);
+    }
+
+    .module > summary {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      min-height: 34px;
+      padding: 8px 12px;
+      cursor: pointer;
+      color: var(--soft);
+      font-size: 11px;
+      font-weight: 700;
+      text-transform: uppercase;
+      list-style: none;
+      overflow-wrap: anywhere;
+    }
+
+    .module > summary::-webkit-details-marker {
+      display: none;
+    }
+
+    .module > summary::after {
+      content: "+";
+      display: inline-grid;
+      place-items: center;
+      width: 18px;
+      height: 18px;
+      border: 1px solid var(--line);
+      border-radius: 999px;
+      color: var(--muted);
+      flex: 0 0 auto;
+    }
+
+    .module[open] > summary::after {
+      content: "-";
+    }
+
+    .module > summary:hover {
+      background: rgba(255, 255, 255, 0.035);
+    }
+
     .token-strip {
       display: grid;
       grid-template-columns: repeat(4, minmax(0, 1fr));
@@ -2914,6 +3030,37 @@ function renderDashboard(snapshots: AgentSnapshot[]): string {
       border-left: 2px solid color-mix(in srgb, var(--accent, #65d6ad), var(--line) 36%);
     }
 
+    .access-grid {
+      display: grid;
+      grid-template-columns: minmax(180px, 0.85fr) minmax(0, 1.15fr);
+      gap: 6px;
+      padding-left: 10px;
+      border-left: 2px solid color-mix(in srgb, var(--accent, #65d6ad), var(--line) 50%);
+    }
+
+    .access-list {
+      display: grid;
+      gap: 4px;
+      max-height: 150px;
+      overflow: auto;
+    }
+
+    .access-row {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) auto;
+      gap: 8px;
+      align-items: center;
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      padding: 6px 7px;
+      background: rgba(255, 255, 255, 0.02);
+      min-width: 0;
+    }
+
+    .access-row.visible {
+      border-color: color-mix(in srgb, var(--accent, #65d6ad), var(--line) 38%);
+    }
+
     .privacy-agent {
       border: 1px solid var(--line);
       border-radius: 8px;
@@ -2981,6 +3128,22 @@ function renderDashboard(snapshots: AgentSnapshot[]): string {
       color: #a8edc9;
     }
 
+    .definition {
+      display: block;
+      margin-top: 4px;
+      color: var(--muted);
+      font-size: 11px;
+      line-height: 1.35;
+    }
+
+    .evidence {
+      display: block;
+      margin-top: 5px;
+      font-family: var(--vscode-editor-font-family), ui-monospace, monospace;
+      font-size: 11px;
+      overflow-wrap: anywhere;
+    }
+
     th,
     td {
       padding: 8px 10px;
@@ -3015,7 +3178,12 @@ function renderDashboard(snapshots: AgentSnapshot[]): string {
       cursor: pointer;
     }
 
-    .message-row.clickable:hover {
+    .access-row.clickable {
+      cursor: pointer;
+    }
+
+    .message-row.clickable:hover,
+    .access-row.clickable:hover {
       border-color: color-mix(in srgb, var(--accent, #65d6ad), var(--line) 30%);
       background: rgba(255, 255, 255, 0.045);
     }
@@ -3168,6 +3336,7 @@ function renderDashboard(snapshots: AgentSnapshot[]): string {
     <nav class="tabs" aria-label="Dashboard views">
       <button type="button" class="tab-button" style="--accent: #65d6ad" data-tab="usage" aria-selected="true">Usage</button>
       <button type="button" class="tab-button" style="--accent: #7aa8ff" data-tab="privacy" aria-selected="false">Privacy telemetry</button>
+      <button type="button" class="tab-button" style="--accent: #0f766e" data-tab="trust" aria-selected="false">Trust Layer</button>
     </nav>
 
     <section class="tab-panel active" data-tab-panel="usage">
@@ -3178,6 +3347,10 @@ function renderDashboard(snapshots: AgentSnapshot[]): string {
 
     <section class="tab-panel" data-tab-panel="privacy">
       ${renderPrivacyTelemetry(snapshots)}
+    </section>
+
+    <section class="tab-panel" data-tab-panel="trust">
+      ${trustLayerHtml}
     </section>
   </main>
   <div class="modal-backdrop" id="messageModal" role="dialog" aria-modal="true" aria-labelledby="messageModalTitle">
@@ -3278,6 +3451,28 @@ function renderDashboard(snapshots: AgentSnapshot[]): string {
         modalContent.textContent = detail.content || 'No source message text was exposed for this row.';
         modal.classList.add('open');
         setSavedState({ openMessageId: messageId });
+        vscode.postMessage({ command: 'modalOpen' });
+      };
+      row.addEventListener('click', open);
+      row.addEventListener('keydown', (event) => {
+        if (event.key === 'Enter' || event.key === ' ') {
+          event.preventDefault();
+          open();
+        }
+      });
+    });
+    document.querySelectorAll('[data-access-path]').forEach((row) => {
+      const open = () => {
+        const pathValue = row.getAttribute('data-access-path') || '';
+        const kind = row.getAttribute('data-access-kind') || 'Access path';
+        markUserActive();
+        saveScrollState();
+        modalTitle.textContent = kind;
+        modalMeta.textContent = 'Full folder path visible to this workspace context';
+        modalStats.replaceChildren();
+        modalContent.textContent = pathValue || 'No folder path available.';
+        modal.classList.add('open');
+        setSavedState({ openMessageId: undefined });
         vscode.postMessage({ command: 'modalOpen' });
       };
       row.addEventListener('click', open);
@@ -3411,42 +3606,47 @@ function renderAgent(agent: AgentSnapshot): string {
           <div class="token-value">${escapeHtml(quotaLeftLabel)}</div>
         </div>
       </div>
-      <div class="explain">${escapeHtml(agent.explanation)}</div>
-      <div class="explain">${agent.isInstalled ? `Detected extension host presence: ${escapeHtml(agent.installedExtensions.join(', '))}` : 'No matching installed extension was reported by this editor extension host.'}</div>
-      ${renderModels(agent.models)}
+      ${renderModule('Agent notes', `
+        <div class="explain">${escapeHtml(agent.explanation)}</div>
+        <div class="explain">${agent.isInstalled ? `Detected extension host presence: ${escapeHtml(agent.installedExtensions.join(', '))}` : 'No matching installed extension was reported by this editor extension host.'}</div>
+      `)}
+      ${renderModels(agent.models, agent.access)}
       ${renderDiagnostics(agent.diagnostics)}
-      ${renderPermissions(agent.permissions)}
+      ${renderPermissions(agent.permissions, agent.access)}
       ${renderMessages(agent.messages)}
-      <table>
-        <thead>
-          <tr>
-            <th>Where this came from</th>
-            <th>Why it counts</th>
-            <th>Tokens</th>
-          </tr>
-        </thead>
-        <tbody>
-          ${rows || '<tr><td colspan="3">No open editor context captured for this agent.</td></tr>'}
-        </tbody>
-      </table>
+      ${renderModule('Sources', `
+        <table>
+          <thead>
+            <tr>
+              <th>Where this came from</th>
+              <th>Why it counts</th>
+              <th>Tokens</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${rows || '<tr><td colspan="3">No open editor context captured for this agent.</td></tr>'}
+          </tbody>
+        </table>
+      `)}
       </div>
     </article>
   `;
 }
 
-function renderModels(models: ModelBreakdown[]): string {
+function renderModels(models: ModelBreakdown[], fallbackAccess: ModelAccessTelemetry): string {
   if (models.length === 0) {
-    return `
+    return renderModule('Models', `
       <div class="model-list">
         <div class="pill">
           <div class="pill-label">Models</div>
           <div class="pill-value">No model-specific records or configured Antigravity models found for this provider.</div>
         </div>
+        ${renderModelAccessTelemetry(fallbackAccess)}
       </div>
-    `;
+    `);
   }
 
-  return `
+  return renderModule('Models', `
     <div class="model-list" aria-label="Model usage">
       ${models.map((model) => `
         <div class="model-card">
@@ -3462,8 +3662,48 @@ function renderModels(models: ModelBreakdown[]): string {
             <div class="pill-value">${formatModelUsageScope(model)}</div>
           </div>
           ${renderModelRecentMessages(model)}
+          ${renderModelAccessTelemetry(model.access)}
         </div>
       `).join('')}
+    </div>
+  `);
+}
+
+function renderModelAccessTelemetry(access: ModelAccessTelemetry): string {
+  const folderRows = access.folders.length > 0
+    ? access.folders.map((folder) => `
+      <div class="access-row clickable" role="button" tabindex="0" data-access-kind="Permitted folder" data-access-path="${escapeHtml(folder)}" title="Show full permitted folder path">
+        <div>
+          <div class="pill-value">${escapeHtml(path.basename(folder) || folder)}</div>
+          <div class="pill-label">${escapeHtml(folder)}</div>
+        </div>
+        <div class="pill-label">Open</div>
+      </div>
+    `).join('')
+    : '<div class="pill-value">No workspace folders are open.</div>';
+  const fileRows = access.files.length > 0
+    ? access.files.map((file) => `
+      <div class="access-row ${file.visible ? 'visible' : ''}">
+        <div>
+          <div class="pill-value">${escapeHtml(file.label)}</div>
+          <div class="pill-label">${escapeHtml(file.filePath)}</div>
+        </div>
+        <div class="pill-value">${file.visible ? 'visible' : 'open'} · ${formatTokenCount(file.tokens)}</div>
+      </div>
+    `).join('')
+    : `<div class="pill-value">${access.visibilityMode === 'disabled' ? 'Open-document estimates are off.' : 'No open editor files are visible.'}</div>`;
+
+  return `
+    <div class="access-grid" aria-label="Model file and folder access telemetry">
+      <div class="pill">
+        <div class="pill-label">Folders exposed to workspace</div>
+        <div class="access-list">${folderRows}</div>
+      </div>
+      <div class="pill">
+        <div class="pill-label">Files visible to model context estimate</div>
+        <div class="access-list">${fileRows}</div>
+        <div class="subtle">${escapeHtml(access.note)}</div>
+      </div>
     </div>
   `;
 }
@@ -3509,7 +3749,7 @@ function renderRateLimitClock(agent: AgentSnapshot): string {
 }
 
 function renderDiagnostics(diagnostics: SourceDiagnostic[]): string {
-  return `
+  return renderModule('Source diagnostics', `
     <div class="model-list" aria-label="Source diagnostics">
       ${diagnostics.map((diagnostic) => `
         <div class="message-row">
@@ -3521,7 +3761,7 @@ function renderDiagnostics(diagnostics: SourceDiagnostic[]): string {
         </div>
       `).join('')}
     </div>
-  `;
+  `);
 }
 
 function renderPrivacyTelemetry(snapshots: AgentSnapshot[]): string {
@@ -3531,8 +3771,8 @@ function renderPrivacyTelemetry(snapshots: AgentSnapshot[]): string {
 
   return `
     <div class="privacy-panel" aria-label="Privacy telemetry">
-      <div class="explain risk-danger"><span class="risk-tag danger">Keep local</span>Red rows are private/sensitive or could represent data leaving the computer through provider apps. Agent Inspector itself reads local IDE-visible metadata and does not upload dashboard contents, but provider extensions and agent apps may send prompts, file snippets, tool output, logs, or secrets to their own services; that remote transfer is not fully observable from this extension.</div>
-      <div class="explain risk-sensitive"><span class="risk-tag sensitive">Sensitive</span>Yellow rows are local data that may contain source code, file paths, prompts, terminal names, workspace structure, credentials, API keys, tokens, environment values, customer data, or proprietary text. These should not leave the computer unless you explicitly trust the provider and the active model/session.</div>
+      <div class="explain risk-danger"><span class="risk-tag danger">Private</span>This view answers: what private or secret-like information did Agent Inspector observe locally, and could a provider agent have sent similar content to a cloud model? Raw secret values are redacted so the dashboard does not become another leak.</div>
+      <div class="explain risk-sensitive"><span class="risk-tag sensitive">Meaning</span><strong>Local-only</strong> means Agent Inspector only read it from local IDE/log metadata. <strong>Provider-cloud possible</strong> means an active provider agent or extension may have sent prompts, selected files, snippets, or tool output to its service, but this extension cannot inspect the exact remote payload. <strong>Confirmed</strong> is only shown when a local source explicitly exposes such a transfer.</div>
       ${snapshots.map((agent) => renderAgentPrivacyTelemetry(agent)).join('')}
     </div>
   `;
@@ -3550,10 +3790,11 @@ function renderAgentPrivacyTelemetry(agent: AgentSnapshot): string {
     ? 'Local status request used; Agent Inspector does not send model prompts off-device.'
     : 'No network request used by Agent Inspector for this agent.';
   const providerTransferLabel = agent.permissions.privateProviderTelemetry
-    ? 'Provider private telemetry is available locally, but remote provider transfer is not observable by this extension.'
-    : 'Provider/private model telemetry not exposed to this extension.';
+      ? 'Provider telemetry is available locally, but remote provider transfer is not observable by this extension.'
+    : 'Provider and model telemetry are not exposed to this extension.';
   const outgoingRisk: PrivacyRisk = agent.permissions.networkAccess || agent.permissions.privateProviderTelemetry ? 'danger' : 'safe';
   const localSourceRisk: PrivacyRisk = filesRead.length > 0 || recentMessages.length > 0 ? 'sensitive' : 'safe';
+  const findings = getPrivacyFindings(agent);
 
   return `
     <section class="privacy-agent" style="--accent: ${agent.accent}">
@@ -3590,7 +3831,9 @@ function renderAgentPrivacyTelemetry(agent: AgentSnapshot): string {
           <div class="pill-value">${riskTag(localSourceRisk)}${formatTokenCount(agent.contextPressureTokens)} context pressure, ${agent.messages.length} message record(s), ${agent.models.length} model row(s). Message text may include private prompts and responses.</div>
         </div>
       </div>
+      ${renderPrivacyFindings(findings)}
       ${renderPrivacyRows('Private information that should not leave this computer', sensitiveDataInventory(agent), 'danger')}
+      ${renderModelAccessPrivacy(agent.models, agent.access)}
       ${renderPrivacyRows('Files, folders, and local sources read', filesRead.map((detail) => [detail.label, detail.note, 'sensitive']))}
       ${renderPrivacyRows('Usage logs and status sources', agent.diagnostics.map((diagnostic) => [diagnostic.label, `${diagnostic.status}: ${diagnostic.note}`, diagnostic.status === 'exact' ? 'sensitive' : 'safe']))}
       ${renderPrivacyRows('Recent model interactions collected', recentMessages.map((message) => [
@@ -3603,16 +3846,246 @@ function renderAgentPrivacyTelemetry(agent: AgentSnapshot): string {
   `;
 }
 
+function renderModelAccessPrivacy(models: ModelBreakdown[], fallbackAccess: ModelAccessTelemetry): string {
+  if (models.length === 0) {
+    const folderRows: Array<[string, string, PrivacyRisk]> = fallbackAccess.folders.map((folder) => [
+      'Provider default model · folder',
+      folder,
+      'sensitive'
+    ]);
+    const fileRows: Array<[string, string, PrivacyRisk]> = fallbackAccess.files.slice(0, 12).map((file) => [
+      `Provider default model · ${file.visible ? 'visible editor' : 'open file'}`,
+      `${file.label} · ${formatTokenCount(file.tokens)} estimated tokens`,
+      file.visible ? 'danger' : 'sensitive'
+    ]);
+
+    return renderPrivacyRows('Per-model visible file and folder access', folderRows.length > 0 || fileRows.length > 0
+      ? [...folderRows, ...fileRows]
+      : [['Provider default model', fallbackAccess.note, 'safe']]);
+  }
+
+  return renderPrivacyRows('Per-model visible file and folder access', models.flatMap((model) => {
+    const folderRows: Array<[string, string, PrivacyRisk]> = model.access.folders.map((folder) => [
+      `${model.name} · folder`,
+      folder,
+      'sensitive'
+    ]);
+    const fileRows: Array<[string, string, PrivacyRisk]> = model.access.files.slice(0, 12).map((file) => [
+      `${model.name} · ${file.visible ? 'visible editor' : 'open file'}`,
+      `${file.label} · ${formatTokenCount(file.tokens)} estimated tokens`,
+      file.visible ? 'danger' : 'sensitive'
+    ]);
+
+    if (folderRows.length === 0 && fileRows.length === 0) {
+      return [[
+        model.name,
+        model.access.visibilityMode === 'disabled'
+          ? 'Open-document estimates are disabled; no file text is included in model context telemetry.'
+          : 'No open editor files are currently visible to this model context estimate.',
+        'safe'
+      ] as [string, string, PrivacyRisk]];
+    }
+
+    return [...folderRows, ...fileRows];
+  }));
+}
+
 function sensitiveDataInventory(agent: AgentSnapshot): Array<[string, string, PrivacyRisk]> {
   const rows: Array<[string, string, PrivacyRisk]> = [
     ['Prompts and responses', 'User questions, agent responses, chain/tool summaries, and message notes can contain proprietary code, business data, credentials, links, incident details, or customer information.', 'danger'],
     ['Source code and open files', 'Open editor documents and workspace estimates may include private repositories, unreleased product logic, secrets in config files, API keys, tokens, certificates, or local paths.', agent.permissions.documentTextRead ? 'danger' : 'sensitive'],
     ['Local usage/session logs', 'Codex, Antigravity, Gemini, Claude, and similar logs can contain prompts, model names, timestamps, token counts, quota state, and sometimes excerpts of conversations.', agent.diagnostics.length > 0 ? 'danger' : 'sensitive'],
-    ['Provider/model transfer', 'Any active provider extension or agent may send selected context, prompts, files, terminal/tool output, and telemetry to a remote model service. Agent Inspector cannot fully verify those remote payloads.', agent.permissions.privateProviderTelemetry || agent.permissions.networkAccess ? 'danger' : 'sensitive'],
+    ['Provider model transfer', 'Any active provider extension or agent may send selected context, prompts, files, terminal/tool output, and telemetry to a remote model service. Agent Inspector cannot fully verify those remote payloads.', agent.permissions.privateProviderTelemetry || agent.permissions.networkAccess ? 'danger' : 'sensitive'],
     ['Terminal/project metadata', 'Terminal names, workspace names, branch names, file paths, and task labels can reveal client names, internal projects, issue IDs, or security-sensitive workflows.', agent.permissions.terminalNamesRead ? 'danger' : 'sensitive']
   ];
 
   return rows;
+}
+
+function getPrivacyFindings(agent: AgentSnapshot): PrivacyFinding[] {
+  const exposure = agent.permissions.privateProviderTelemetry || agent.permissions.networkAccess
+    ? 'provider-cloud-possible'
+    : 'local-only';
+  const findings: PrivacyFinding[] = [];
+  const seen = new Set<string>();
+
+  const addFinding = (finding: PrivacyFinding): void => {
+    const key = `${finding.label}|${finding.source}|${finding.evidence}`;
+    if (seen.has(key)) {
+      return;
+    }
+    seen.add(key);
+    findings.push(finding);
+  };
+
+  const sources: Array<{ source: string; text: string; defaultRisk: PrivacyRisk }> = [
+    ...agent.messages.flatMap((message) => [
+      { source: `Message question${message.modelName ? ` · ${message.modelName}` : ''}`, text: message.userQuestion || message.content || message.note, defaultRisk: 'danger' as const },
+      { source: `Message response${message.modelName ? ` · ${message.modelName}` : ''}`, text: message.agentResponse || '', defaultRisk: 'danger' as const },
+      { source: `Message thinking${message.modelName ? ` · ${message.modelName}` : ''}`, text: message.agentThinking || '', defaultRisk: 'danger' as const }
+    ]),
+    ...agent.details.map((detail) => ({
+      source: detail.label,
+      text: `${detail.label}\n${detail.note}`,
+      defaultRisk: 'sensitive' as const
+    })),
+    ...agent.diagnostics.map((diagnostic) => ({
+      source: diagnostic.label,
+      text: `${diagnostic.label}\n${diagnostic.note}`,
+      defaultRisk: diagnostic.status === 'exact' ? 'sensitive' as const : 'safe' as const
+    }))
+  ];
+
+  for (const item of sources) {
+    for (const detected of detectSensitiveText(item.text)) {
+      addFinding({
+        ...detected,
+        source: item.source,
+        exposure,
+        risk: detected.risk === 'danger' ? 'danger' : item.defaultRisk
+      });
+    }
+  }
+
+  if (agent.permissions.documentTextRead) {
+    addFinding({
+      label: 'Open editor text',
+      definition: 'Text currently open in the IDE. This can include source code, configs, secrets, proprietary notes, or customer data.',
+      source: 'VS Code open documents',
+      evidence: `${formatTokenCount(agent.observedTokens)} estimated context tokens read locally`,
+      exposure,
+      risk: exposure === 'provider-cloud-possible' ? 'danger' : 'sensitive'
+    });
+  }
+
+  if (agent.messages.length > 0) {
+    addFinding({
+      label: 'Conversation content',
+      definition: 'User prompts, agent replies, and any exposed thinking/tool summaries. This is often the most sensitive thing shared with an agent.',
+      source: 'Local usage/session records',
+      evidence: `${agent.messages.length} message record(s), ${formatTokenCount(agent.messageTokens)} message tokens`,
+      exposure,
+      risk: exposure === 'provider-cloud-possible' ? 'danger' : 'sensitive'
+    });
+  }
+
+  if (agent.diagnostics.some((diagnostic) => diagnostic.status === 'exact')) {
+    addFinding({
+      label: 'Provider usage metadata',
+      definition: 'Model names, timestamps, token counts, quota/rate-limit state, and local account/status metadata. Usually not a secret, but useful operational telemetry.',
+      source: 'Local provider status/log source',
+      evidence: agent.diagnostics.filter((diagnostic) => diagnostic.status === 'exact').map((diagnostic) => diagnostic.label).join(', '),
+      exposure: 'local-only',
+      risk: 'sensitive'
+    });
+  }
+
+  return findings.sort((a, b) => riskWeight(b.risk) - riskWeight(a.risk) || a.label.localeCompare(b.label)).slice(0, 18);
+}
+
+function detectSensitiveText(text: string): Array<Omit<PrivacyFinding, 'source' | 'exposure'>> {
+  if (!text.trim()) {
+    return [];
+  }
+
+  const rules: Array<{
+    label: string;
+    definition: string;
+    risk: PrivacyRisk;
+    pattern: RegExp;
+  }> = [
+    {
+      label: 'API key or access token',
+      definition: 'Credential-like string used to authenticate to a service. These should never be sent to model providers unless intentionally required.',
+      risk: 'danger',
+      pattern: /\b(?:api[_-]?key|access[_-]?token|auth[_-]?token|bearer|secret|client[_-]?secret|password|passwd|pwd)\b\s*[:=]\s*["']?([A-Za-z0-9._~+/=-]{8,})/gi
+    },
+    {
+      label: 'OpenAI-style key',
+      definition: 'OpenAI API key pattern. Treat as a credential even when shown in logs or examples.',
+      risk: 'danger',
+      pattern: /\bsk-[A-Za-z0-9_-]{16,}\b/g
+    },
+    {
+      label: 'Private key material',
+      definition: 'Private certificate/SSH/JWT signing key material. This must stay local.',
+      risk: 'danger',
+      pattern: /-----BEGIN [A-Z ]*PRIVATE KEY-----/g
+    },
+    {
+      label: 'Environment variable secret',
+      definition: 'Environment assignment that appears to contain a secret, token, credential, or password.',
+      risk: 'danger',
+      pattern: /\b[A-Z0-9_]*(?:TOKEN|SECRET|PASSWORD|PASSWD|API_KEY|PRIVATE_KEY)[A-Z0-9_]*\s*=\s*["']?[^"'\s]{6,}/g
+    },
+    {
+      label: 'Email address',
+      definition: 'Personal or account identifier. Not always secret, but private and often tied to provider accounts or customers.',
+      risk: 'sensitive',
+      pattern: /\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b/gi
+    },
+    {
+      label: 'Local file path',
+      definition: 'Local username, workspace, repository, or machine path. Can reveal project names, customers, and filesystem layout.',
+      risk: 'sensitive',
+      pattern: /(?:\/Users\/[^\s"'<>]+|\/home\/[^\s"'<>]+|[A-Za-z]:\\[^\s"'<>]+)/g
+    },
+    {
+      label: 'Private config file',
+      definition: 'Configuration file names often contain credentials, provider settings, local endpoints, or internal infrastructure details.',
+      risk: 'sensitive',
+      pattern: /\b(?:\.env(?:\.[A-Za-z0-9_-]+)?|mcp_config\.json|settings\.json|credentials\.json|config\.json)\b/g
+    },
+    {
+      label: 'URL or endpoint',
+      definition: 'Service endpoint, local server, repository, or internal URL. May expose infrastructure or private app routes.',
+      risk: 'sensitive',
+      pattern: /\bhttps?:\/\/[^\s"'<>]+/gi
+    }
+  ];
+
+  return rules.flatMap((rule) => {
+    const matches = [...text.matchAll(rule.pattern)].slice(0, 3);
+    return matches.map((match) => ({
+      label: rule.label,
+      definition: rule.definition,
+      evidence: redactEvidence(match[0]),
+      risk: rule.risk
+    }));
+  });
+}
+
+function renderPrivacyFindings(findings: PrivacyFinding[]): string {
+  if (findings.length === 0) {
+    return renderModule('Detected private or secret material', `
+      <div class="message-list">
+        <div class="pill risk-safe">
+          <div class="pill-label">Detected private or secret material</div>
+          <div class="pill-value">${riskTag('safe')}No obvious secret patterns were detected in the local telemetry Agent Inspector can read. This does not prove the provider agent saw no private data.</div>
+        </div>
+      </div>
+    `);
+  }
+
+  return renderModule('Detected private or secret material', `
+    <div class="message-list" aria-label="Detected private or secret information">
+      <div class="pill-label">Detected private or secret material and cloud exposure meaning</div>
+      ${findings.map((finding) => `
+        <div class="message-row ${riskClass(finding.risk)}">
+          <div class="pill-value">
+            ${riskTag(finding.risk)}${escapeHtml(finding.label)}
+            <span class="definition">${escapeHtml(finding.definition)}</span>
+            <span class="evidence">Evidence: ${escapeHtml(finding.evidence)}</span>
+          </div>
+          <div class="pill-value">
+            <strong>${escapeHtml(exposureLabel(finding.exposure))}</strong>
+            <span class="definition">${escapeHtml(exposureDefinition(finding.exposure))}</span>
+            <span class="evidence">Source: ${escapeHtml(finding.source)}</span>
+          </div>
+        </div>
+      `).join('')}
+    </div>
+  `);
 }
 
 function renderPrivacyRows(
@@ -3621,17 +4094,17 @@ function renderPrivacyRows(
   defaultRisk: PrivacyRisk = 'safe'
 ): string {
   if (rows.length === 0) {
-    return `
+    return renderModule(title, `
       <div class="message-list">
         <div class="pill ${riskClass(defaultRisk)}">
           <div class="pill-label">${escapeHtml(title)}</div>
           <div class="pill-value">${riskTag(defaultRisk)}Nothing exposed or collected for this category.</div>
         </div>
       </div>
-    `;
+    `);
   }
 
-  return `
+  return renderModule(title, `
     <div class="message-list" aria-label="${escapeHtml(title)}">
       <div class="pill-label">${escapeHtml(title)}</div>
       ${rows.map(([label, value, risk]) => `
@@ -3641,6 +4114,15 @@ function renderPrivacyRows(
         </div>
       `).join('')}
     </div>
+  `);
+}
+
+function renderModule(title: string, content: string): string {
+  return `
+    <details class="module">
+      <summary>${escapeHtml(title)}</summary>
+      ${content}
+    </details>
   `;
 }
 
@@ -3651,6 +4133,62 @@ function riskClass(risk: PrivacyRisk): string {
 function riskTag(risk: PrivacyRisk): string {
   const label = risk === 'danger' ? 'private' : risk === 'sensitive' ? 'sensitive' : 'local';
   return `<span class="risk-tag ${risk}">${label}</span>`;
+}
+
+function riskWeight(risk: PrivacyRisk): number {
+  return risk === 'danger' ? 3 : risk === 'sensitive' ? 2 : 1;
+}
+
+function exposureLabel(exposure: ExposureStatus): string {
+  switch (exposure) {
+    case 'provider-cloud-confirmed':
+      return 'Confirmed sent to provider/cloud';
+    case 'provider-cloud-possible':
+      return 'Provider/cloud possible';
+    case 'not-observable':
+      return 'Remote transfer not observable';
+    case 'local-only':
+    default:
+      return 'Observed locally only';
+  }
+}
+
+function exposureDefinition(exposure: ExposureStatus): string {
+  switch (exposure) {
+    case 'provider-cloud-confirmed':
+      return 'A local source explicitly reported that this data or its containing event was sent to a remote provider.';
+    case 'provider-cloud-possible':
+      return 'An active provider agent/model may have sent similar prompt, file, or tool context to its cloud service. Agent Inspector cannot see the exact remote payload.';
+    case 'not-observable':
+      return 'The extension cannot determine whether this left the device from available local metadata.';
+    case 'local-only':
+    default:
+      return 'Agent Inspector observed this in local IDE, log, or status metadata. No outgoing transfer by Agent Inspector was detected.';
+  }
+}
+
+function redactEvidence(value: string): string {
+  const normalized = value.replace(/\s+/g, ' ').trim();
+
+  if (normalized.length <= 12) {
+    return normalized.replace(/.(?=.{3})/g, '*');
+  }
+
+  if (normalized.includes('@')) {
+    return normalized.replace(/\b([^@\s]{1,2})[^@\s]*@([^.\s]{1,2})[^.\s]*(\.[A-Z]{2,})\b/gi, '$1***@$2***$3');
+  }
+
+  if (normalized.startsWith('/')) {
+    const parts = normalized.split('/').filter(Boolean);
+    return `/${parts.slice(0, 2).join('/')}/.../${parts.slice(-1)[0] || ''}`;
+  }
+
+  if (/^[A-Za-z]:\\/.test(normalized)) {
+    const parts = normalized.split('\\').filter(Boolean);
+    return `${parts.slice(0, 2).join('\\')}\\...\\${parts.slice(-1)[0] || ''}`;
+  }
+
+  return `${normalized.slice(0, 6)}...${normalized.slice(-4)}`;
 }
 
 function formatModelUsageScope(model: ModelBreakdown): string {
@@ -3665,17 +4203,30 @@ function formatModelUsageScope(model: ModelBreakdown): string {
   return `${model.percentUsed}% of ${formatTokenCount(model.contextWindow)}`;
 }
 
-function renderPermissions(permissions: PermissionSnapshot): string {
+function renderPermissions(permissions: PermissionSnapshot, access: ModelAccessTelemetry): string {
+  const policy = getPolicy(extensionContext);
+  const writeFolders = policy.scopeLocks.length > 0 ? policy.scopeLocks : access.folders;
+  const writeAccessLabel = policy.scopeLocks.length > 0
+    ? 'Limited to scope locks after explicit Safe Agent apply'
+    : 'All workspace folders after explicit Safe Agent apply';
+  const readFolderRows = access.folders.length > 0
+    ? access.folders.map((folder) => renderAccessFolderRow('Read access folder', folder, 'Read')).join('')
+    : '<div class="pill-value">No workspace folder is open.</div>';
+  const writeFolderRows = writeFolders.length > 0
+    ? writeFolders.map((folder) => renderAccessFolderRow('Write access folder', folder, 'Write')).join('')
+    : '<div class="pill-value">No write folder is currently available.</div>';
   const rows = [
     ['Workspace read', permissions.workspaceRead ? 'Granted by VS Code workspace access' : 'Not granted'],
     ['Open documents', permissions.documentTextRead ? 'Granted, used for estimates' : 'Off in settings'],
+    ['Project folder read', access.folders.length > 0 ? `${access.folders.length} folder(s). Click a folder below to view the full path.` : 'No workspace folder is open'],
+    ['Safe Agent write', writeAccessLabel],
     ['Terminal names', permissions.terminalNamesRead ? 'Granted, names only' : 'Not granted'],
     ['Network', permissions.networkAccess ? 'Used' : 'Not used'],
     ['Persistent storage', permissions.persistentStorage ? 'Used' : 'Not used'],
     ['Private provider telemetry', permissions.privateProviderTelemetry ? 'Available' : 'Not available']
   ];
 
-  return `
+  return renderModule('Permissions', `
     <div class="privacy-grid" aria-label="Privacy and permissions">
       ${rows.map(([label, value]) => `
         <div class="pill">
@@ -3684,22 +4235,45 @@ function renderPermissions(permissions: PermissionSnapshot): string {
         </div>
       `).join('')}
     </div>
+    <div class="access-grid" aria-label="Read and write folder access">
+      <div class="pill">
+        <div class="pill-label">Read access folders</div>
+        <div class="access-list">${readFolderRows}</div>
+      </div>
+      <div class="pill">
+        <div class="pill-label">Write access folders</div>
+        <div class="access-list">${writeFolderRows}</div>
+        <div class="subtle">Write access only applies when you run Safe Agent and choose Apply.</div>
+      </div>
+    </div>
+  `);
+}
+
+function renderAccessFolderRow(kind: string, folder: string, accessType: string): string {
+  return `
+    <div class="access-row clickable" role="button" tabindex="0" data-access-kind="${escapeHtml(kind)}" data-access-path="${escapeHtml(folder)}" title="Show full ${accessType.toLowerCase()} folder path">
+      <div>
+        <div class="pill-value">${escapeHtml(path.basename(folder) || folder)}</div>
+        <div class="pill-label">${escapeHtml(folder)}</div>
+      </div>
+      <div class="pill-label">${escapeHtml(accessType)}</div>
+    </div>
   `;
 }
 
 function renderMessages(messages: MessageRecord[]): string {
   if (messages.length === 0) {
-    return `
+    return renderModule('Messages', `
       <div class="message-list">
         <div class="pill">
           <div class="pill-label">Message-specific usage</div>
           <div class="pill-value">No manual message token entries recorded for this agent.</div>
         </div>
       </div>
-    `;
+    `);
   }
 
-  return `
+  return renderModule('Messages', `
     <div class="message-list" aria-label="Message token usage">
       ${messages.slice(0, 8).map((message) => `
         <div class="message-row clickable" role="button" tabindex="0" data-message-id="${escapeHtml(message.id)}" title="Open message details">
@@ -3711,7 +4285,7 @@ function renderMessages(messages: MessageRecord[]): string {
         </div>
       `).join('')}
     </div>
-  `;
+  `);
 }
 
 function getDashboardMessageDetails(snapshots: AgentSnapshot[]): Record<string, {

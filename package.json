@@ -40,11 +40,14 @@
     "onCommand:agentInspector.stopSession",
     "onCommand:agentInspector.recordMessage",
     "onCommand:agentInspector.resetUsage",
+    "onCommand:agentInspector.analyzeLocalVerdict",
     "onView:aiTrustLayer.sidebar",
     "onCommand:aiTrustLayer.openDashboard",
     "onCommand:aiTrustLayer.analyzeExtensions",
     "onCommand:aiTrustLayer.scanProjectFolder",
     "onCommand:aiTrustLayer.scanProjectFile",
+    "onCommand:aiTrustLayer.configureLocalLlm",
+    "onCommand:aiTrustLayer.explainWithLocalLlm",
     "onCommand:aiTrustLayer.configureProjectExclusions",
     "onCommand:aiTrustLayer.manageCustomRules",
     "onCommand:aiTrustLayer.exportCustomRules",
@@ -91,6 +94,11 @@
         "category": "Agent Inspector"
       },
       {
+        "command": "agentInspector.analyzeLocalVerdict",
+        "title": "Agent Inspector: Analyse Local Verdict",
+        "category": "Agent Inspector"
+      },
+      {
         "command": "aiTrustLayer.openDashboard",
         "title": "Agent Inspector: Open Security Dashboard",
         "category": "Agent Inspector"
@@ -123,6 +131,16 @@
       {
         "command": "aiTrustLayer.scanProjectFile",
         "title": "Agent Inspector: Scan Project File",
+        "category": "Agent Inspector"
+      },
+      {
+        "command": "aiTrustLayer.configureLocalLlm",
+        "title": "Agent Inspector: Configure Local LLM",
+        "category": "Agent Inspector"
+      },
+      {
+        "command": "aiTrustLayer.explainWithLocalLlm",
+        "title": "Agent Inspector: Explain Results with Local LLM",
         "category": "Agent Inspector"
       },
       {
@@ -207,6 +225,11 @@
             "copilot",
             "claude",
             "aider",
+            "opencode",
+            "openclaw",
+            "goose",
+            "continue",
+            "tabby",
             "gemini",
             "gpt-oss",
             "gpt oss",
@@ -411,6 +434,22 @@
           "default": "https://api.openai.com/v1/responses",
           "description": "Cloud AI endpoint used when provider is cloud."
         },
+        "aiTrustLayer.ollamaEndpoint": {
+          "type": "string",
+          "default": "http://localhost:11434",
+          "description": "Local Ollama server used to explain Agent Inspector scan results."
+        },
+        "aiTrustLayer.ollamaModel": {
+          "type": "string",
+          "default": "llama3.1",
+          "description": "Ollama model used to turn scan logs and findings into human-readable explanations."
+        },
+        "aiTrustLayer.ollamaTimeoutSeconds": {
+          "type": "number",
+          "default": 180,
+          "minimum": 10,
+          "description": "Maximum time to wait for local Ollama analysis before reporting a timeout. Increase this for large local models or first-run model loading."
+        },
         "aiTrustLayer.maxScanFilesPerExtension": {
           "type": "number",
           "default": 120,
@@ -494,6 +533,9 @@
           "command": "agentInspector.resetUsage"
         },
         {
+          "command": "agentInspector.analyzeLocalVerdict"
+        },
+        {
           "command": "aiTrustLayer.openDashboard"
         },
         {
@@ -513,6 +555,12 @@
         },
         {
           "command": "aiTrustLayer.scanProjectFile"
+        },
+        {
+          "command": "aiTrustLayer.configureLocalLlm"
+        },
+        {
+          "command": "aiTrustLayer.explainWithLocalLlm"
         },
         {
           "command": "aiTrustLayer.configureProjectExclusions"

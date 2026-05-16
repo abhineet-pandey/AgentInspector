@@ -15,12 +15,22 @@ export function getPolicy(context: vscode.ExtensionContext): TrustPolicy {
     privacyMode: cfg.get<boolean>("privacyMode", true),
     defaultModelProvider: cfg.get<"local" | "cloud">("defaultModelProvider", "local"),
     cloudEndpoint: cfg.get<string>("cloudEndpoint", "https://api.openai.com/v1/responses"),
+    localLlm: {
+      provider: "ollama",
+      endpoint: normalizeEndpoint(cfg.get<string>("ollamaEndpoint", "http://localhost:11434")),
+      model: cfg.get<string>("ollamaModel", "llama3.1"),
+      timeoutSeconds: Math.max(10, cfg.get<number>("ollamaTimeoutSeconds", 180))
+    },
     maxScanFilesPerExtension: cfg.get<number>("maxScanFilesPerExtension", 120),
     maxProjectScanFiles: cfg.get<number>("maxProjectScanFiles", 3000),
     projectScanExclusions: cfg.get<string[]>("projectScanExclusions", []),
     customSecurityRules: parseCustomRules(cfg.get<unknown[]>("customSecurityRules", [])),
     scopeLocks
   };
+}
+
+function normalizeEndpoint(input: string): string {
+  return input.replace(/\/+$/, "");
 }
 
 function parseCustomRules(input: unknown[]): CustomSecurityRule[] {

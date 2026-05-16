@@ -1,11 +1,12 @@
 import * as vscode from "vscode";
-import { DiffEditSnapshot, MessageAuditEntry, OutboundEvent, ProjectAnalysis } from "./types";
+import { DiffEditSnapshot, LlmInsight, MessageAuditEntry, OutboundEvent, ProjectAnalysis } from "./types";
 
 const OUTBOUND_EVENTS_KEY = "outboundEvents";
 const EDIT_SNAPSHOTS_KEY = "editSnapshots";
 const PROJECT_ANALYSIS_KEY = "projectAnalysis";
 const PROJECT_EXCLUSIONS_KEY = "projectExclusions";
 const MESSAGE_AUDIT_KEY = "messageAudit";
+const LLM_INSIGHT_KEY = "llmInsight";
 
 export function appendOutboundEvent(context: vscode.ExtensionContext, event: OutboundEvent): void {
   const events = context.globalState.get<OutboundEvent[]>(OUTBOUND_EVENTS_KEY, []);
@@ -59,6 +60,14 @@ export function appendMessageAuditEntry(context: vscode.ExtensionContext, entry:
 
 export function getMessageAuditEntries(context: vscode.ExtensionContext): MessageAuditEntry[] {
   return context.globalState.get<MessageAuditEntry[]>(MESSAGE_AUDIT_KEY, []);
+}
+
+export function saveLlmInsight(context: vscode.ExtensionContext, insight: LlmInsight): void {
+  context.globalState.update(LLM_INSIGHT_KEY, insight);
+}
+
+export function getLlmInsight(context: vscode.ExtensionContext): LlmInsight | undefined {
+  return context.globalState.get<LlmInsight>(LLM_INSIGHT_KEY);
 }
 
 export function replaceExtensionMessageAuditEntries(

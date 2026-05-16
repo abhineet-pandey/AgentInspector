@@ -1,5 +1,12 @@
 export type ModelProvider = "local" | "cloud";
 
+export interface LocalLlmConfig {
+  provider: "ollama";
+  endpoint: string;
+  model: string;
+  timeoutSeconds: number;
+}
+
 export interface TrustPolicy {
   domainAllowlist: string[];
   domainDenylist: string[];
@@ -7,6 +14,7 @@ export interface TrustPolicy {
   privacyMode: boolean;
   defaultModelProvider: ModelProvider;
   cloudEndpoint: string;
+  localLlm: LocalLlmConfig;
   maxScanFilesPerExtension: number;
   maxProjectScanFiles: number;
   projectScanExclusions: string[];
@@ -76,6 +84,20 @@ export interface ProjectAnalysis {
   fileAccessSignals: string[];
   outboundDomains: string[];
   findings: ProjectFinding[];
+}
+
+export interface LlmInsight {
+  timestamp: string;
+  provider: "ollama";
+  endpoint: string;
+  model: string;
+  summary: string;
+  inputs: {
+    projectFindings: number;
+    extensionRisks: number;
+    outboundEvents: number;
+    messageAuditEntries: number;
+  };
 }
 
 export interface MessageAuditEntry {

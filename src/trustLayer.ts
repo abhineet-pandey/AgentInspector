@@ -1,22 +1,27 @@
 import * as vscode from "vscode";
 import {
   appendMessageAuditEntry,
+  getLlmInsight,
   getOutboundEvents,
   getMessageAuditEntries,
   getProjectAnalysis,
   getProjectExclusions,
   replaceExtensionMessageAuditEntries,
   saveProjectAnalysis,
+  saveLlmInsight,
   setProjectExclusions
 } from "./audit";
+import { configureLocalLlm, generateLlmInsight } from "./llmAnalyzer";
 import { getPolicy, setScopeLocks } from "./policy";
 import { scanProjectTarget } from "./projectScanner";
 import { analyzeInstalledExtensions, buildExtensionMessageAuditEntries } from "./scanner";
 import { rollbackLastEdit, runSafeAgent } from "./safeAgent";
-import { CustomSecurityRule, ExtensionRisk, MessageAuditEntry, ProjectAnalysis } from "./types";
+import { CustomSecurityRule, ExtensionRisk, LlmInsight, MessageAuditEntry, ProjectAnalysis } from "./types";
 
 let lastRisks: ExtensionRisk[] = [];
 let lastProjectAnalysis: ProjectAnalysis | undefined;
+let lastLlmInsight: LlmInsight | undefined;
+let localLlmAnalyzing = false;
 
 export function activateTrustLayer(context: vscode.ExtensionContext): void {
   const sidebarProvider = new TrustSidebarProvider(context, () => lastRisks, () => lastProjectAnalysis);
@@ -30,6 +35,7 @@ export function activateTrustLayer(context: vscode.ExtensionContext): void {
   context.subscriptions.push(statusBar);
 
   const refreshUi = (): void => {
+    lastLlmInsight = getLlmInsight(context);
     sidebarProvider.refresh();
     updateStatusBar(context, statusBar);
   };
@@ -102,6 +108,31 @@ export function activateTrustLayer(context: vscode.ExtensionContext): void {
   context.subscriptions.push(
     vscode.commands.registerCommand("aiTrustLayer.scanProjectFile", async () => {
       await runProjectScan("file");
+    })
+  );
+
+  context.subscriptions.push(
+    vscode.commands.registerCommand("aiTrustLayer.configureLocalLlm", async () => {
+      const changed = await configureLocalLlm(context);
+      if (changed) {
+        refreshUi();
+        const runNow = await vscode.window.showInformationMessage(
+          "Local LLM configured. Generate a human-readable explanation now?",
+          "Generate Explanation",
+          "Later"
+        );
+        if (runNow === "Generate Explanation") {
+          await runLocalLlmInsight(context, refreshUi);
+          return;
+        }
+      }
+      refreshUi();
+    })
+  );
+
+  context.subscriptions.push(
+    vscode.commands.registerCommand("aiTrustLayer.explainWithLocalLlm", async () => {
+      await runLocalLlmInsight(context, refreshUi);
     })
   );
 
@@ -374,6 +405,40 @@ export function activateTrustLayer(context: vscode.ExtensionContext): void {
     });
 }
 
+async function runLocalLlmInsight(context: vscode.ExtensionContext, refreshUi: () => void): Promise<void> {
+  if (localLlmAnalyzing) {
+    return;
+  }
+  localLlmAnalyzing = true;
+  refreshUi();
+
+  try {
+    const insight = await vscode.window.withProgress(
+      {
+        location: vscode.ProgressLocation.Notification,
+        title: "Agent Inspector: asking local LLM to explain results",
+        cancellable: false
+      },
+      () =>
+        generateLlmInsight(
+          context,
+          lastProjectAnalysis || getProjectAnalysis(context),
+          lastRisks,
+          getOutboundEvents(context),
+          getMessageAuditEntries(context)
+        )
+    );
+    lastLlmInsight = insight;
+    saveLlmInsight(context, insight);
+    vscode.window.showInformationMessage(`Local LLM analysis complete with ${insight.model}.`);
+  } catch (error) {
+    vscode.window.showErrorMessage(`Local LLM analysis failed: ${(error as Error).message}`);
+  } finally {
+    localLlmAnalyzing = false;
+    refreshUi();
+  }
+}
+
 class TrustSidebarProvider implements vscode.WebviewViewProvider {
   public static readonly viewType = "aiTrustLayer.sidebar";
   private view?: vscode.WebviewView;
@@ -404,6 +469,12 @@ class TrustSidebarProvider implements vscode.WebviewViewProvider {
           break;
         case "manageRules":
           await vscode.commands.executeCommand("aiTrustLayer.manageCustomRules");
+          break;
+        case "configureLocalLlm":
+          await vscode.commands.executeCommand("aiTrustLayer.configureLocalLlm");
+          break;
+        case "explainWithLocalLlm":
+          await vscode.commands.executeCommand("aiTrustLayer.explainWithLocalLlm");
           break;
         case "safeAgent":
           await vscode.commands.executeCommand("aiTrustLayer.runSafeAgent");
@@ -444,8 +515,9 @@ class TrustSidebarProvider implements vscode.WebviewViewProvider {
     const events = getOutboundEvents(this.context).slice(0, 10);
     const risks = this.getRisks().slice(0, 10);
     const project = this.getProject();
+    const insight = lastLlmInsight || getLlmInsight(this.context);
     const exclusions = getProjectExclusions(this.context);
-    this.view.webview.html = renderSidebar(policy, events, risks, project, exclusions);
+    this.view.webview.html = renderSidebar(policy, events, risks, project, exclusions, insight);
   }
 }
 
@@ -464,7 +536,8 @@ function renderSidebar(
   events: ReturnType<typeof getOutboundEvents>,
   risks: ExtensionRisk[],
   project: ProjectAnalysis | undefined,
-  exclusions: string[]
+  exclusions: string[],
+  insight: LlmInsight | undefined
 ): string {
   const riskRows = risks
     .map(
@@ -483,6 +556,11 @@ function renderSidebar(
     .join("\n");
 
   const projectRisk = project ? `${project.riskScore}` : "-";
+  const insightSummary = insight
+    ? `<div class="insight"><div class="small">Model: ${escapeHtml(insight.model)} · ${escapeHtml(
+        new Date(insight.timestamp).toLocaleString()
+      )}</div>${renderMarkdownish(insight.summary)}</div>`
+    : renderLocalLlmSetup(policy.localLlm.endpoint, policy.localLlm.model, "sidebar", localLlmAnalyzing);
 
   return `<!doctype html>
 <html lang="en">
@@ -532,6 +610,8 @@ summary { cursor: pointer; font-size: 12px; color: var(--muted); font-weight: 60
     <button class="primary" onclick="run('scanProject')">Scan Folder</button>
     <button class="primary" onclick="run('scanProjectFile')">Scan File</button>
     <button onclick="run('projectExclusions')">Set Exclusions</button>
+    <button onclick="run('configureLocalLlm')">LLM Settings</button>
+    <button class="primary" onclick="run('explainWithLocalLlm')">Explain Results</button>
     <button onclick="run('manageRules')">Manage Rules</button>
     <button onclick="run('safeAgent')">Run Safe Agent</button>
     <button onclick="run('rollback')">Roll Back</button>
@@ -540,6 +620,11 @@ summary { cursor: pointer; font-size: 12px; color: var(--muted); font-weight: 60
     <button onclick="run('currentRules')">Current Rules</button>
     <button onclick="run('settings')">Open Settings</button>
   </div>
+
+  <details class="card" open>
+    <summary>Human-Readable Local LLM Analysis</summary>
+    <div class="sectionBody">${insightSummary}</div>
+  </details>
 
   <details class="card" open>
     <summary>Extension Permission Profile</summary>
@@ -578,11 +663,17 @@ function renderFullDashboard(
   risks: ExtensionRisk[],
   project: ProjectAnalysis | undefined,
   exclusions: string[],
-  messageAudit: MessageAuditEntry[]
+  messageAudit: MessageAuditEntry[],
+  insight: LlmInsight | undefined
 ): string {
   const highRiskCount = risks.filter((r) => r.riskScore >= 50).length;
   const blockedCount = events.filter((e) => e.blocked).length;
   const agentProfile = buildAgentProfile(policy);
+  const insightBlock = insight
+    ? `<div class="sub">Generated locally with ${escapeHtml(insight.model)} at ${escapeHtml(
+        new Date(insight.timestamp).toLocaleString()
+      )}</div><div class="llm-summary">${renderMarkdownish(insight.summary)}</div>`
+    : renderLocalLlmSetup(policy.localLlm.endpoint, policy.localLlm.model, "dashboard", localLlmAnalyzing);
 
   const riskRows = risks
     .map(
@@ -669,6 +760,8 @@ button.primary { background: var(--accent); border-color: var(--accent); color:#
     <button class="primary" onclick="run('scanFolder')">Scan Folder</button>
     <button class="primary" onclick="run('scanFile')">Scan File</button>
     <button onclick="run('configureExclusions')">Exclude File/Folder</button>
+    <button onclick="run('configureLocalLlm')">LLM Settings</button>
+    <button class="primary" onclick="run('explainWithLocalLlm')">Explain Results</button>
     <button onclick="run('manageRules')">Manage Rules</button>
     <button onclick="run('scanExtensions')">Rescan Extensions</button>
     <button onclick="run('openOutboundLog')">Outbound Data Log</button>
@@ -685,6 +778,11 @@ button.primary { background: var(--accent); border-color: var(--accent); color:#
     <div class="card"><div class="label">Allowlist Domains</div><div class="value">${policy.domainAllowlist.length}</div></div>
     <div class="card"><div class="label">Denylist Domains</div><div class="value">${policy.domainDenylist.length}</div></div>
   </div>
+
+  <details class="card" open>
+    <summary class="sectionSummary">Human-Readable Local LLM Analysis</summary>
+    <div class="sectionBody">${insightBlock}</div>
+  </details>
 
   <details class="card" open>
     <summary class="sectionSummary">Agent Permission Profile</summary>
@@ -804,6 +902,83 @@ function escapeHtml(input: string): string {
 
 function escapeScriptJson(input: unknown): string {
   return JSON.stringify(input).replace(/</g, "\\u003c");
+}
+
+function renderLocalLlmSetup(
+  endpoint: string,
+  model: string,
+  surface: "sidebar" | "dashboard" | "tab",
+  analyzing: boolean
+): string {
+  const compact = surface === "sidebar";
+  const heading = compact ? "" : '<div class="pill-label">Local LLM explanation is ready to configure</div>';
+  const configureButton = surface === "tab"
+    ? `<button type="button" data-command="aiTrustLayer.configureLocalLlm"${analyzing ? " disabled" : ""}>Select Server/Model</button>`
+    : `<button type="button" onclick="run('configureLocalLlm')"${analyzing ? " disabled" : ""}>Select Server/Model</button>`;
+  const generateButton = surface === "tab"
+    ? `<button type="button" style="--accent: #0f766e" data-command="aiTrustLayer.explainWithLocalLlm"${analyzing ? " disabled" : ""}>${analyzing ? "Analyzing..." : "Generate and Reload"}</button>`
+    : `<button type="button" class="primary" onclick="run('explainWithLocalLlm')"${analyzing ? " disabled" : ""}>${analyzing ? "Analyzing..." : "Generate and Reload"}</button>`;
+  return `
+    <div class="llm-setup">
+      ${heading}
+      <div class="${compact ? "small" : "sub"}">No local LLM explanation has been generated yet.</div>
+      <div class="${compact ? "small" : "sub"}">Server: <strong>${escapeHtml(endpoint)}</strong></div>
+      <div class="${compact ? "small" : "sub"}">Model: <strong>${escapeHtml(model)}</strong></div>
+      <div class="llm-actions">
+        ${configureButton}
+        ${generateButton}
+      </div>
+    </div>
+  `;
+}
+
+function renderMarkdownish(input: string): string {
+  const lines = input.split(/\r?\n/);
+  const out: string[] = [];
+  let listOpen = false;
+
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (!trimmed) {
+      if (listOpen) {
+        out.push("</ul>");
+        listOpen = false;
+      }
+      continue;
+    }
+
+    const heading = trimmed.match(/^#{1,3}\s+(.+)$/);
+    if (heading) {
+      if (listOpen) {
+        out.push("</ul>");
+        listOpen = false;
+      }
+      out.push(`<h3>${escapeHtml(heading[1])}</h3>`);
+      continue;
+    }
+
+    const bullet = trimmed.match(/^[-*]\s+(.+)$/);
+    if (bullet) {
+      if (!listOpen) {
+        out.push("<ul>");
+        listOpen = true;
+      }
+      out.push(`<li>${escapeHtml(bullet[1])}</li>`);
+      continue;
+    }
+
+    if (listOpen) {
+      out.push("</ul>");
+      listOpen = false;
+    }
+    out.push(`<p>${escapeHtml(trimmed)}</p>`);
+  }
+
+  if (listOpen) {
+    out.push("</ul>");
+  }
+
+  return out.join("");
 }
 
 async function exportCustomRules(rules: CustomSecurityRule[], defaultFileName = "ai-trust-layer-rules.json"): Promise<void> {
@@ -1002,6 +1177,7 @@ export function renderTrustLayerTab(context: vscode.ExtensionContext): string {
   const events = getOutboundEvents(context).slice(0, 12);
   const risks = lastRisks.slice(0, 12);
   const project = lastProjectAnalysis || getProjectAnalysis(context);
+  const insight = lastLlmInsight || getLlmInsight(context);
   const exclusions = getProjectExclusions(context);
   const messageAudit = getMessageAuditEntries(context).slice(0, 12);
   const highRiskCount = risks.filter((risk) => risk.riskScore >= 50).length;
@@ -1068,6 +1244,8 @@ export function renderTrustLayerTab(context: vscode.ExtensionContext): string {
         <button type="button" style="--accent: #ee6b6e" data-command="aiTrustLayer.rollbackLastEdit">Roll Back</button>
         <button type="button" data-command="aiTrustLayer.configureScope">Set Scope</button>
         <button type="button" data-command="aiTrustLayer.configureProjectExclusions">Set Exclusions</button>
+        <button type="button" data-command="aiTrustLayer.configureLocalLlm">LLM Settings</button>
+        <button type="button" style="--accent: #0f766e" data-command="aiTrustLayer.explainWithLocalLlm">Explain Results</button>
         <button type="button" data-command="aiTrustLayer.manageCustomRules">Manage Rules</button>
         <button type="button" data-command="aiTrustLayer.openOutboundDataLog">Outbound Log</button>
         <button type="button" data-command="aiTrustLayer.openCurrentRules">Current Rules</button>
@@ -1107,6 +1285,13 @@ export function renderTrustLayerTab(context: vscode.ExtensionContext): string {
             <div class="pill-value">${agentProfile.permissions.map(escapeHtml).join(", ")}</div>
           </div>
         </div>
+      `)}
+
+      ${renderTrustSection("Human-Readable Local LLM Analysis", insight ? `
+        <div class="explain">Generated locally with ${escapeHtml(insight.model)} at ${escapeHtml(new Date(insight.timestamp).toLocaleString())}</div>
+        <div class="llm-summary">${renderMarkdownish(insight.summary)}</div>
+      ` : `
+        ${renderLocalLlmSetup(policy.localLlm.endpoint, policy.localLlm.model, "tab", localLlmAnalyzing)}
       `)}
 
       ${renderTrustSection("Project Permission and Access Analysis", `

@@ -19,6 +19,7 @@ It also includes the AI Trust Layer feature set from the companion security exte
 - scope locks so AI edits can only touch selected paths,
 - one-click roll back of the last AI-applied edit,
 - project folder and file security scans with configurable exclusions,
+- optional Ollama-based local LLM explanations of scan results and logs,
 - custom regex security rules with import/export commands,
 - a Trust Layer activity-bar sidebar, status summary, and security dashboard.
 
@@ -60,6 +61,7 @@ When a real usage log or manually recorded message tokens are available, those e
 - `Agent Inspector: Stop Agent Session`
 - `Agent Inspector: Record Message Tokens`
 - `Agent Inspector: Reset Token Counters`
+- `Agent Inspector: Analyse Local Verdict`
 - `Agent Inspector: Open Security Dashboard`
 - `Agent Inspector: Analyze Installed Extensions`
 - `Agent Inspector: Run Safe Agent Edit`
@@ -67,6 +69,8 @@ When a real usage log or manually recorded message tokens are available, those e
 - `Agent Inspector: Configure Scope Locks`
 - `Agent Inspector: Scan Project Folder`
 - `Agent Inspector: Scan Project File`
+- `Agent Inspector: Configure Local LLM`
+- `Agent Inspector: Explain Results with Local LLM`
 - `Agent Inspector: Configure Project Scan Exclusions`
 - `Agent Inspector: Manage Custom Security Rules`
 - `Agent Inspector: Export Custom Security Rules`
@@ -90,6 +94,8 @@ Set `agentInspector.autoRefreshSeconds` to control timer-based refresh. The defa
 
 The Trust Layer features store scan summaries, scope locks, rollback snapshots, and outbound-message audit entries in VS Code extension state. They do not add external background telemetry. Cloud requests only happen through the explicit Safe Agent flow and are governed by `aiTrustLayer.*` policy settings.
 
+Local LLM explanations use your configured Ollama server and model. The Usage, Privacy telemetry, and Trust Layer tabs include a local verdict panel when a model is selected. The prompt is built from the latest usage/privacy telemetry or Trust Layer findings, with configured redaction patterns applied before the local request is sent.
+
 ## Trust Layer Settings
 
 - `aiTrustLayer.domainAllowlist`
@@ -98,6 +104,8 @@ The Trust Layer features store scan summaries, scope locks, rollback snapshots, 
 - `aiTrustLayer.privacyMode`
 - `aiTrustLayer.defaultModelProvider`
 - `aiTrustLayer.cloudEndpoint`
+- `aiTrustLayer.ollamaEndpoint`
+- `aiTrustLayer.ollamaModel`
 - `aiTrustLayer.maxScanFilesPerExtension`
 - `aiTrustLayer.maxProjectScanFiles`
 - `aiTrustLayer.projectScanExclusions`
@@ -120,6 +128,8 @@ If your editor or agent writes token usage to a local file, add it to `agentInsp
 ```
 
 Supported agent ids are `claude`, `codex`, `gemini`, `gpt-oss`, `copilot`, `cursor`, `aider`, and `antigravity`.
+
+Local agent detection also includes Ollama and OpenClaw/OpenCode-style local coding tools when matching terminals, extensions, or the configured Ollama model are available.
 
 Supported formats:
 

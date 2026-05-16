@@ -6,8 +6,11 @@ import * as path from 'path';
 import { exec } from 'child_process';
 import { promisify } from 'util';
 import * as vscode from 'vscode';
+import { getLlmInsight, saveLlmInsight } from './audit';
+import { generateLocalInsightFromPayload } from './llmAnalyzer';
 import { activateTrustLayer, deactivateTrustLayer, renderTrustLayerTab } from './trustLayer';
 import { getPolicy } from './policy';
+import { LlmInsight } from './types';
 
 const execAsync = promisify(exec);
 
@@ -245,6 +248,13 @@ interface PrivacyFinding {
   risk: PrivacyRisk;
 }
 
+interface UrgentPrecheckItem {
+  label: string;
+  source: string;
+  evidence: string;
+  action: string;
+}
+
 const manualSessions = new Map<string, { name: string; createdAt: number }>();
 const resetMarkers = new Map<string, number>();
 const messageRecords: MessageRecord[] = [];
@@ -287,10 +297,30 @@ const AGENT_PROFILES: AgentProfile[] = [
     name: 'GPT-OSS',
     modelHint: 'Local/open model agent',
     contextWindow: 128000,
-    keywords: ['gpt-oss', 'gpt oss', 'oss', 'llama', 'qwen', 'mistral', 'ollama'],
-    extensionKeywords: ['gpt-oss', 'gpt oss', 'ollama', 'llama', 'qwen', 'mistral'],
+    keywords: ['gpt-oss', 'gpt oss', 'oss', 'llama', 'qwen', 'mistral'],
+    extensionKeywords: ['gpt-oss', 'gpt oss', 'llama', 'qwen', 'mistral'],
     accent: '#c084fc',
     explanation: 'Tracks local or open-weight agent terminals and uses the configured token estimator for consumed context.'
+  },
+  {
+    id: 'ollama',
+    name: 'Ollama',
+    modelHint: 'Ollama local LLM server',
+    contextWindow: 128000,
+    keywords: ['ollama', 'llama', 'qwen', 'mistral', 'codellama', 'deepseek-coder'],
+    extensionKeywords: ['ollama', 'llama', 'qwen', 'mistral', 'codellama', 'deepseek-coder'],
+    accent: '#34d399',
+    explanation: 'Shows the configured local Ollama model and any matching local model terminal or extension signal.'
+  },
+  {
+    id: 'openclaw',
+    name: 'OpenClaw / OpenCode',
+    modelHint: 'Local coding agent',
+    contextWindow: 128000,
+    keywords: ['openclaw', 'open claw', 'opencode', 'open code', 'goose', 'continue', 'tabby'],
+    extensionKeywords: ['openclaw', 'open claw', 'opencode', 'open code', 'goose', 'continue', 'tabby'],
+    accent: '#22d3ee',
+    explanation: 'Tracks OpenClaw/OpenCode-style local coding agents and similar local-first coding assistants when detected.'
   },
   {
     id: 'copilot',
@@ -341,6 +371,15 @@ let refreshDebounce: NodeJS.Timeout | undefined;
 let dashboardModalOpen = false;
 let dashboardUserActiveUntil = 0;
 let extensionContext: vscode.ExtensionContext;
+let localVerdictAnalyzing = false;
+let workspaceUrgentItems: UrgentPrecheckItem[] = [];
+let workspaceUrgentScanKey = '';
+let workspaceUrgentScanAt = 0;
+let workspaceUrgentScanPromise: Promise<void> | undefined;
+
+const WORKSPACE_URGENT_SCAN_TTL_MS = 15000;
+const WORKSPACE_URGENT_MAX_FILES = 700;
+const WORKSPACE_URGENT_MAX_BYTES = 256000;
 
 export function activate(context: vscode.ExtensionContext): void {
   extensionContext = context;
@@ -357,8 +396,26 @@ export function activate(context: vscode.ExtensionContext): void {
     vscode.commands.registerCommand('agentInspector.stopSession', () => stopManualSession()),
     vscode.commands.registerCommand('agentInspector.recordMessage', () => recordMessageUsage()),
     vscode.commands.registerCommand('agentInspector.resetUsage', () => resetUsageCounters()),
+    vscode.commands.registerCommand('agentInspector.analyzeLocalVerdict', () => analyzeLocalDashboardVerdict()),
     vscode.window.onDidChangeActiveTextEditor(() => scheduleRefresh()),
-    vscode.workspace.onDidChangeTextDocument(() => scheduleRefresh()),
+    vscode.workspace.onDidChangeTextDocument((event) => {
+      if (event.document.uri.scheme === 'file') {
+        workspaceUrgentScanAt = 0;
+      }
+      scheduleRefresh();
+    }),
+    vscode.workspace.onDidSaveTextDocument((document) => {
+      if (document.uri.scheme === 'file') {
+        workspaceUrgentScanAt = 0;
+      }
+      scheduleRefresh(0);
+    }),
+    vscode.workspace.onDidChangeWorkspaceFolders(() => {
+      workspaceUrgentItems = [];
+      workspaceUrgentScanKey = '';
+      workspaceUrgentScanAt = 0;
+      scheduleRefresh(0);
+    }),
     vscode.window.onDidOpenTerminal(() => scheduleRefresh()),
     vscode.window.onDidCloseTerminal(() => scheduleRefresh()),
     vscode.workspace.onDidChangeConfiguration((event) => {
@@ -637,13 +694,113 @@ function showDashboard(context: vscode.ExtensionContext): void {
       if (message.command === 'resetUsage') {
         void resetUsageCounters();
       }
+
+      if (message.command === 'agentInspector.analyzeLocalVerdict') {
+        void analyzeLocalDashboardVerdict();
+      }
     });
   }
 
   void refreshDashboard(true);
 }
 
+async function analyzeLocalDashboardVerdict(): Promise<void> {
+  if (localVerdictAnalyzing) {
+    return;
+  }
+  localVerdictAnalyzing = true;
+  void refreshDashboard(true);
+
+  await refreshWorkspaceUrgentPrecheck(true);
+  const snapshots = getAgentSnapshots();
+  const urgentPrecheck = getUrgentPrecheckItems(snapshots);
+  const payload = {
+    urgentPrecheck: urgentPrecheck.map((item) => ({
+      label: item.label,
+      source: item.source,
+      evidence: item.evidence,
+      suggestedAction: item.action
+    })),
+    usage: snapshots.map((agent) => ({
+      agent: agent.name,
+      source: agent.source,
+      active: agent.isActive,
+      installed: agent.isInstalled,
+      usedTokens: agent.usedTokens,
+      contextPressureTokens: agent.contextPressureTokens,
+      contextUsedPercent: agent.contextUsedPercent,
+      remainingTokens: agent.remainingTokens,
+      quotaRemainingPercentage: agent.quotaRemainingPercentage,
+      rateLimitUsedPercent: agent.rateLimitUsedPercent,
+      models: agent.models.slice(0, 12).map((model) => ({
+        name: model.name,
+        source: model.source,
+        tokens: model.tokens,
+        percentUsed: model.percentUsed,
+        messages: model.messages,
+        unknownTokenMessages: model.unknownTokenMessages
+      })),
+      diagnostics: agent.diagnostics.map((diagnostic) => ({
+        label: diagnostic.label,
+        status: diagnostic.status,
+        note: diagnostic.note
+      }))
+    })),
+    privacy: snapshots.map((agent) => ({
+      agent: agent.name,
+      permissions: agent.permissions,
+      visibleFolders: agent.access.folders.slice(0, 12),
+      visibleFiles: agent.access.files.slice(0, 20).map((file) => ({
+        label: file.label,
+        path: file.filePath,
+        tokens: file.tokens,
+        visible: file.visible
+      })),
+      recentMessages: agent.messages.slice(0, 12).map((message) => ({
+        modelName: message.modelName,
+        promptTokens: message.promptTokens,
+        responseTokens: message.responseTokens,
+        totalTokens: message.totalTokens,
+        note: message.note,
+        tokensKnown: message.tokensKnown
+      }))
+    }))
+  };
+
+  try {
+    const insight = await vscode.window.withProgress(
+      {
+        location: vscode.ProgressLocation.Notification,
+        title: 'Agent Inspector: asking local LLM for final verdict',
+        cancellable: false
+      },
+      () =>
+        generateLocalInsightFromPayload(contextOrThrow(), 'Agent Inspector Usage and Privacy Telemetry', payload, {
+          projectFindings: urgentPrecheck.length,
+          extensionRisks: snapshots.filter((agent) => agent.isInstalled).length,
+          outboundEvents: snapshots.reduce((sum, agent) => sum + Number(agent.permissions.networkAccess), 0),
+          messageAuditEntries: snapshots.reduce((sum, agent) => sum + agent.messages.length, 0)
+        })
+    );
+    saveLlmInsight(contextOrThrow(), insight);
+    vscode.window.showInformationMessage(`Local final verdict complete with ${insight.model}.`);
+  } catch (error) {
+    vscode.window.showErrorMessage(`Local final verdict failed: ${(error as Error).message}`);
+  } finally {
+    localVerdictAnalyzing = false;
+    void refreshDashboard(true);
+  }
+}
+
+function contextOrThrow(): vscode.ExtensionContext {
+  if (!extensionContext) {
+    throw new Error('Agent Inspector is not activated yet.');
+  }
+  return extensionContext;
+}
+
 async function refreshDashboard(forceWebview = false): Promise<void> {
+  await refreshWorkspaceUrgentPrecheck(forceWebview);
   await refreshAntigravityStatusSignals();
   const snapshots = getAgentSnapshots();
   updateStatusBar(snapshots);
@@ -697,6 +854,7 @@ function contextReserveColor(remainingPercent: number): string {
 
 function getAgentSnapshots(): AgentSnapshot[] {
   const config = vscode.workspace.getConfiguration('agentInspector');
+  const policy = getPolicy(extensionContext);
   const includeOpenDocuments = config.get<boolean>('includeOpenDocuments', true);
   const showUninstalledAgents = config.get<boolean>('showUninstalledAgents', false);
   const showWorkspaceEstimateForInstalledAgents = config.get<boolean>('showWorkspaceEstimateForInstalledAgents', true);
@@ -723,8 +881,9 @@ function getAgentSnapshots(): AgentSnapshot[] {
     const isInstalled = matchedExtensions.length > 0;
     const configuredAntigravityModels = getConfiguredModels(profile);
     const hasAntigravityModels = hasAntigravityHost && configuredAntigravityModels.length > 0;
+    const hasConfiguredOllamaModel = profile.id === 'ollama' && policy.localLlm.model.trim().length > 0;
     const hasProviderSignal = matchedTerminals.length > 0 || matchedManual.length > 0 || hasUsageFile || hasStatusApi;
-    const shouldShow = showUninstalledAgents || isInstalled || hasProviderSignal || hasAntigravityModels;
+    const shouldShow = showUninstalledAgents || isInstalled || hasProviderSignal || hasAntigravityModels || hasConfiguredOllamaModel;
 
     if (!shouldShow) {
       return [];
@@ -757,7 +916,7 @@ function getAgentSnapshots(): AgentSnapshot[] {
     const remainingTokens = Math.max(0, contextWindow - contextPressureTokens);
     const contextUsedPercent = contextWindow === 0 ? 0 : Math.min(100, Math.round((contextPressureTokens / contextWindow) * 100));
     const percentUsed = contextUsedPercent;
-    const isActive = hasProviderSignal || messageTokens > 0 || hasWorkspaceEstimate;
+    const isActive = hasProviderSignal || messageTokens > 0 || hasWorkspaceEstimate || hasConfiguredOllamaModel;
 
     return [{
       id: profile.id,
@@ -790,7 +949,7 @@ function getAgentSnapshots(): AgentSnapshot[] {
       messages,
       models,
       diagnostics: getSourceDiagnostics(profile, matchedUsageFiles, matchedExtensions, models, matchedStatusSignals),
-      details: getProfileDetails(details, matchedTerminals, matchedManual, matchedUsageFiles, matchedExtensions, matchedStatusSignals, messages, sessionTokens, isActive, hasProviderSignal),
+      details: getProfileDetails(details, matchedTerminals, matchedManual, matchedUsageFiles, matchedExtensions, matchedStatusSignals, messages, sessionTokens, isActive, hasProviderSignal || hasConfiguredOllamaModel),
       lastUpdated: new Date().toLocaleTimeString()
     }];
   }).sort((a, b) => Number(b.isActive) - Number(a.isActive) || b.usedTokens - a.usedTokens || a.name.localeCompare(b.name));
@@ -1101,8 +1260,26 @@ function dedupeMessages(messages: MessageRecord[]): MessageRecord[] {
 
 function getConfiguredModels(profile: AgentProfile): ConfiguredModel[] {
   const config = vscode.workspace.getConfiguration('agentInspector');
-  return config.get<ConfiguredModel[]>('antigravityModels', [])
+  const antigravityModels = config.get<ConfiguredModel[]>('antigravityModels', [])
     .filter((model) => model.agentId === profile.id && model.name);
+  if (profile.id !== 'ollama') {
+    return antigravityModels;
+  }
+
+  const policy = getPolicy(extensionContext);
+  const ollamaModel = policy.localLlm.model.trim();
+  if (!ollamaModel) {
+    return antigravityModels;
+  }
+
+  return [
+    {
+      agentId: 'ollama',
+      name: ollamaModel,
+      contextWindow: profile.contextWindow
+    },
+    ...antigravityModels.filter((model) => model.name !== ollamaModel)
+  ];
 }
 
 function getModelBreakdown(
@@ -1149,7 +1326,9 @@ function getModelBreakdown(
       messages: 0,
       unknownTokenMessages: 0,
       recentMessages: [],
-      source: 'Available in Antigravity; exact token telemetry was not found in accessible local metadata.',
+      source: profile.id === 'ollama'
+        ? 'Configured local Ollama model; exact token telemetry was not found in accessible local metadata.'
+        : 'Available in Antigravity; exact token telemetry was not found in accessible local metadata.',
       access
     });
   }
@@ -2613,6 +2792,18 @@ function renderDashboard(snapshots: AgentSnapshot[], trustLayerHtml: string): st
   const totalCredits = activeSnapshots.reduce((sum, agent) => sum + agent.creditsUsed, 0);
   const updatedAt = new Date().toLocaleString();
   const messageDetails = getDashboardMessageDetails(snapshots);
+  const policy = getPolicy(extensionContext);
+  const localInsight = getLlmInsight(extensionContext);
+  const urgentItems = getUrgentPrecheckItems(snapshots);
+  const workspaceNames = (vscode.workspace.workspaceFolders || []).map((folder) => folder.name).join(', ') || 'No workspace folder';
+  const localVerdictPanel = renderLocalVerdictPanel(
+    policy.localLlm.endpoint,
+    policy.localLlm.model,
+    localInsight,
+    localVerdictAnalyzing,
+    urgentItems,
+    workspaceNames
+  );
   const usedTokensHelp = `Sum of current context pressure for active agents. For Codex this comes from the newest token_count.last_token_usage event in ~/.codex/sessions, not the lifetime cumulative session total.`;
   const remainingTokensHelp = `Sum of context window tokens left for active agents: context window minus current context pressure. This is separate from rate limits and provider quota.`;
   const activeAgentsHelp = `Agents shown as active because this IDE detected a matching extension, terminal/manual session, provider status API row, usage log, or workspace estimate.`;
@@ -2926,6 +3117,42 @@ function renderDashboard(snapshots: AgentSnapshot[], trustLayerHtml: string): st
 
     .module > summary:hover {
       background: rgba(255, 255, 255, 0.035);
+    }
+
+    .local-verdict {
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      margin: 0 0 12px;
+      padding: 12px;
+      background: rgba(255, 255, 255, 0.025);
+    }
+
+    .module-head {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 10px;
+    }
+
+    .module-head h2 {
+      margin: 0 0 4px;
+      font-size: 15px;
+    }
+
+    .local-verdict-body {
+      color: var(--soft);
+      font-size: 12px;
+      line-height: 1.45;
+    }
+
+    .local-verdict-body h3 {
+      margin: 10px 0 4px;
+      font-size: 13px;
+    }
+
+    .local-verdict-body p {
+      margin: 6px 0;
     }
 
     .token-strip {
@@ -3329,6 +3556,7 @@ function renderDashboard(snapshots: AgentSnapshot[], trustLayerHtml: string): st
       </div>
       <div class="actions">
         <button type="button" style="--accent: #65d6ad" data-command="refresh">Refresh</button>
+        <button type="button" style="--accent: #0f766e" data-command="agentInspector.analyzeLocalVerdict"${localVerdictAnalyzing ? ' disabled' : ''}>${localVerdictAnalyzing ? 'Analyzing...' : 'Analyse Local Verdict'}</button>
         <button type="button" style="--accent: #7aa8ff" data-command="recordMessage">Record message</button>
         <button type="button" style="--accent: #ff9f6e" data-command="resetUsage">Reset</button>
         <div class="badge" style="--accent: #65d6ad">${activeSnapshots.length} active / ${snapshots.length} shown</div>
@@ -3361,16 +3589,19 @@ function renderDashboard(snapshots: AgentSnapshot[], trustLayerHtml: string): st
     </nav>
 
     <section class="tab-panel active" data-tab-panel="usage">
+      ${localVerdictPanel}
       <div class="agents">
         ${snapshots.length === 0 ? '<div class="empty">No matching agent extensions, terminals, manual sessions, or usage logs detected in this IDE.</div>' : snapshots.map(renderAgent).join('')}
       </div>
     </section>
 
     <section class="tab-panel" data-tab-panel="privacy">
+      ${localVerdictPanel}
       ${renderPrivacyTelemetry(snapshots)}
     </section>
 
     <section class="tab-panel" data-tab-panel="trust">
+      ${localVerdictPanel}
       ${trustLayerHtml}
     </section>
   </main>
@@ -4356,6 +4587,317 @@ function formatMessageDetailContent(message: MessageRecord): string {
   return sections.length > 0
     ? sections.join('\n\n')
     : 'No source message text was exposed for this row.';
+}
+
+function renderLocalVerdictPanel(
+  endpoint: string,
+  model: string,
+  insight: LlmInsight | undefined,
+  analyzing: boolean,
+  urgentItems: UrgentPrecheckItem[],
+  workspaceNames: string
+): string {
+  const hasModel = model.trim().length > 0;
+  const urgentPrecheck = renderUrgentPrecheck(urgentItems);
+  const body = insight
+    ? `<div class="subtle">Generated locally with ${escapeHtml(insight.model)} at ${escapeHtml(new Date(insight.timestamp).toLocaleString())}</div>
+       ${urgentPrecheck}
+       <div class="local-verdict-body">${renderMarkdownish(insight.summary)}</div>`
+    : `<div class="subtle">Local verdict is ready when a local LLM server and model are selected.</div>
+       ${urgentPrecheck}
+       <div class="privacy-grid">
+         <div class="pill">
+           <div class="pill-label">Local LLM server</div>
+           <div class="pill-value">${escapeHtml(endpoint)}</div>
+         </div>
+         <div class="pill">
+           <div class="pill-label">Selected model</div>
+           <div class="pill-value">${hasModel ? escapeHtml(model) : 'Not selected'}</div>
+         </div>
+       </div>`;
+
+  return `
+    <section class="module local-verdict" aria-label="Local LLM final verdict">
+      <div class="module-head">
+        <div>
+          <h2>Local Final Verdict</h2>
+          <div class="subtle">Analyse Usage, Privacy telemetry, Trust Layer signals, and current workspace files with your local model.</div>
+          <div class="subtle">Workspace: ${escapeHtml(workspaceNames)}</div>
+        </div>
+        <div class="actions">
+          <button type="button" style="--accent: #7aa8ff" data-command="aiTrustLayer.configureLocalLlm"${analyzing ? ' disabled' : ''}>Select LLM</button>
+          <button type="button" style="--accent: #0f766e" data-command="agentInspector.analyzeLocalVerdict"${hasModel && !analyzing ? '' : ' disabled'}>${analyzing ? 'Analyzing...' : 'Analyse'}</button>
+        </div>
+      </div>
+      ${body}
+    </section>
+  `;
+}
+
+function renderUrgentPrecheck(items: UrgentPrecheckItem[]): string {
+  if (items.length === 0) {
+    return `
+      <div class="pill risk-safe">
+        <div class="pill-label">Urgent precheck before LLM or git push</div>
+        <div class="pill-value">${riskTag('safe')}No obvious passwords, API keys, access tokens, or private key markers were detected in local telemetry Agent Inspector can read.</div>
+      </div>
+    `;
+  }
+
+  return `
+    <div class="message-list" aria-label="Urgent items before LLM or git push">
+      <div class="pill risk-danger">
+        <div class="pill-label">Urgent precheck before LLM or git push</div>
+        <div class="pill-value">${riskTag('danger')}${items.length} secret-like item(s) need review before sending context to a model or pushing to git.</div>
+      </div>
+      ${items.slice(0, 8).map((item) => `
+        <div class="pill risk-danger">
+          <div class="pill-label">${escapeHtml(item.label)} · ${escapeHtml(item.source)}</div>
+          <div class="pill-value">${escapeHtml(item.evidence)}. ${escapeHtml(item.action)}</div>
+        </div>
+      `).join('')}
+    </div>
+  `;
+}
+
+function renderMarkdownish(input: string): string {
+  const lines = input.split(/\r?\n/);
+  const out: string[] = [];
+  let listOpen = false;
+
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (!trimmed) {
+      if (listOpen) {
+        out.push('</ul>');
+        listOpen = false;
+      }
+      continue;
+    }
+
+    const heading = trimmed.match(/^#{1,3}\s+(.+)$/);
+    if (heading) {
+      if (listOpen) {
+        out.push('</ul>');
+        listOpen = false;
+      }
+      out.push(`<h3>${escapeHtml(heading[1])}</h3>`);
+      continue;
+    }
+
+    const bullet = trimmed.match(/^[-*]\s+(.+)$/);
+    if (bullet) {
+      if (!listOpen) {
+        out.push('<ul>');
+        listOpen = true;
+      }
+      out.push(`<li>${escapeHtml(bullet[1])}</li>`);
+      continue;
+    }
+
+    if (listOpen) {
+      out.push('</ul>');
+      listOpen = false;
+    }
+    out.push(`<p>${escapeHtml(trimmed)}</p>`);
+  }
+
+  if (listOpen) {
+    out.push('</ul>');
+  }
+
+  return out.join('');
+}
+
+async function refreshWorkspaceUrgentPrecheck(force = false): Promise<void> {
+  const folders = vscode.workspace.workspaceFolders || [];
+  const key = folders.map((folder) => folder.uri.fsPath).sort().join('|');
+  const fresh = key === workspaceUrgentScanKey && Date.now() - workspaceUrgentScanAt < WORKSPACE_URGENT_SCAN_TTL_MS;
+
+  if (!force && fresh) {
+    return;
+  }
+
+  if (workspaceUrgentScanPromise) {
+    await workspaceUrgentScanPromise;
+    return;
+  }
+
+  workspaceUrgentScanPromise = scanWorkspaceUrgentItems(folders)
+    .then((items) => {
+      workspaceUrgentItems = items;
+      workspaceUrgentScanKey = key;
+      workspaceUrgentScanAt = Date.now();
+    })
+    .finally(() => {
+      workspaceUrgentScanPromise = undefined;
+    });
+
+  await workspaceUrgentScanPromise;
+}
+
+async function scanWorkspaceUrgentItems(folders: readonly vscode.WorkspaceFolder[]): Promise<UrgentPrecheckItem[]> {
+  const out: UrgentPrecheckItem[] = [];
+  const seen = new Set<string>();
+  let visitedFiles = 0;
+
+  const addItem = (item: UrgentPrecheckItem): void => {
+    const key = `${item.label}|${item.source}|${item.evidence}`;
+    if (seen.has(key)) {
+      return;
+    }
+    seen.add(key);
+    out.push(item);
+  };
+
+  const scanFile = async (filePath: string): Promise<void> => {
+    if (visitedFiles >= WORKSPACE_URGENT_MAX_FILES || !isWorkspaceSecretScanCandidate(filePath)) {
+      return;
+    }
+
+    visitedFiles += 1;
+    let stat: fs.Stats;
+    try {
+      stat = await fs.promises.stat(filePath);
+    } catch {
+      return;
+    }
+    if (stat.size > WORKSPACE_URGENT_MAX_BYTES) {
+      return;
+    }
+
+    let text = '';
+    try {
+      text = await fs.promises.readFile(filePath, 'utf8');
+    } catch {
+      return;
+    }
+
+    for (const finding of detectSensitiveText(text)) {
+      if (finding.risk !== 'danger') {
+        continue;
+      }
+      addItem({
+        label: finding.label,
+        source: `Workspace file: ${filePath}`,
+        evidence: finding.evidence,
+        action: urgentActionForFinding(finding.label)
+      });
+    }
+  };
+
+  const walk = async (dir: string): Promise<void> => {
+    if (visitedFiles >= WORKSPACE_URGENT_MAX_FILES) {
+      return;
+    }
+
+    let entries: fs.Dirent[];
+    try {
+      entries = await fs.promises.readdir(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+
+    for (const entry of entries) {
+      if (visitedFiles >= WORKSPACE_URGENT_MAX_FILES) {
+        return;
+      }
+
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        if (shouldSkipWorkspaceSecretDir(entry.name)) {
+          continue;
+        }
+        await walk(full);
+      } else if (entry.isFile()) {
+        await scanFile(full);
+      }
+    }
+  };
+
+  for (const folder of folders) {
+    await walk(folder.uri.fsPath);
+  }
+
+  return out.slice(0, 40);
+}
+
+function shouldSkipWorkspaceSecretDir(name: string): boolean {
+  return ['.git', 'node_modules', 'dist', 'build', '.next', '.nuxt', 'coverage', 'out', 'vendor'].includes(name);
+}
+
+function isWorkspaceSecretScanCandidate(filePath: string): boolean {
+  const base = path.basename(filePath).toLowerCase();
+  if (base.includes('.env') || ['.npmrc', '.pypirc', 'credentials', 'credentials.json', 'secrets.json'].includes(base)) {
+    return true;
+  }
+  return /\.(ts|tsx|js|jsx|mjs|cjs|json|yaml|yml|py|java|go|rb|sh|bash|zsh|ps1|toml|ini|cfg|env|md|txt|properties)$/i.test(filePath);
+}
+
+function getUrgentPrecheckItems(snapshots: AgentSnapshot[]): UrgentPrecheckItem[] {
+  const items: UrgentPrecheckItem[] = [];
+  const seen = new Set<string>();
+  const addItem = (item: UrgentPrecheckItem): void => {
+    const key = `${item.label}|${item.source}|${item.evidence}`;
+    if (seen.has(key)) {
+      return;
+    }
+    seen.add(key);
+    items.push(item);
+  };
+
+  for (const item of workspaceUrgentItems) {
+    addItem(item);
+  }
+
+  for (const agent of snapshots) {
+    const sources: Array<{ source: string; text: string }> = [
+      ...agent.messages.flatMap((message) => [
+        { source: `${agent.name} message note`, text: message.note },
+        { source: `${agent.name} user question`, text: message.userQuestion || message.content || '' },
+        { source: `${agent.name} agent response`, text: message.agentResponse || '' },
+        { source: `${agent.name} agent thinking`, text: message.agentThinking || '' }
+      ]),
+      ...agent.details.map((detail) => ({
+        source: `${agent.name} detail: ${detail.label}`,
+        text: `${detail.label}\n${detail.note}`
+      })),
+      ...agent.diagnostics.map((diagnostic) => ({
+        source: `${agent.name} source: ${diagnostic.label}`,
+        text: `${diagnostic.label}\n${diagnostic.note}`
+      })),
+      ...agent.access.files.map((file) => ({
+        source: `${agent.name} visible file`,
+        text: `${file.label}\n${file.filePath}`
+      }))
+    ];
+
+    for (const source of sources) {
+      for (const finding of detectSensitiveText(source.text)) {
+        if (finding.risk !== 'danger') {
+          continue;
+        }
+        addItem({
+          label: finding.label,
+          source: source.source,
+          evidence: finding.evidence,
+          action: urgentActionForFinding(finding.label)
+        });
+      }
+    }
+  }
+
+  return items.slice(0, 24);
+}
+
+function urgentActionForFinding(label: string): string {
+  if (label.includes('Private key')) {
+    return 'Remove the private key from the context/repo, rotate it if it was exposed, and add the file to ignore rules before pushing.';
+  }
+  if (label.includes('API key') || label.includes('token') || label.includes('secret') || label.includes('Environment')) {
+    return 'Remove or redact the credential, rotate it if real, and verify it is not staged before sending to an LLM or pushing.';
+  }
+  return 'Review and redact this item before sending context to an LLM or pushing to git.';
 }
 
 function jsonForScript(value: unknown): string {

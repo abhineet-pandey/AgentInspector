@@ -253,6 +253,9 @@ interface UrgentPrecheckItem {
   source: string;
   evidence: string;
   action: string;
+  filePath?: string;
+  lineNumber?: number;
+  snippet?: string;
 }
 
 const manualSessions = new Map<string, { name: string; createdAt: number }>();
@@ -377,9 +380,28 @@ let workspaceUrgentScanKey = '';
 let workspaceUrgentScanAt = 0;
 let workspaceUrgentScanPromise: Promise<void> | undefined;
 
-const WORKSPACE_URGENT_SCAN_TTL_MS = 15000;
-const WORKSPACE_URGENT_MAX_FILES = 700;
+const WORKSPACE_URGENT_SCAN_TTL_MS = 300000;
+const WORKSPACE_URGENT_MAX_FILES = 300;
 const WORKSPACE_URGENT_MAX_BYTES = 256000;
+const DASHBOARD_COMMANDS = new Set([
+  'refresh',
+  'recordMessage',
+  'resetUsage',
+  'agentInspector.analyzeLocalVerdict',
+  'agentInspector.openUrgentLeak',
+  'aiTrustLayer.configureLocalLlm',
+  'aiTrustLayer.analyzeExtensions',
+  'aiTrustLayer.scanProjectFolder',
+  'aiTrustLayer.scanProjectFile',
+  'aiTrustLayer.runSafeAgent',
+  'aiTrustLayer.rollbackLastEdit',
+  'aiTrustLayer.configureScope',
+  'aiTrustLayer.configureProjectExclusions',
+  'aiTrustLayer.explainWithLocalLlm',
+  'aiTrustLayer.manageCustomRules',
+  'aiTrustLayer.openOutboundDataLog',
+  'aiTrustLayer.openCurrentRules'
+]);
 
 export function activate(context: vscode.ExtensionContext): void {
   extensionContext = context;
@@ -427,7 +449,7 @@ export function activate(context: vscode.ExtensionContext): void {
   );
 
   configureAutoRefresh(context);
-  if (vscode.workspace.getConfiguration('agentInspector').get<boolean>('openDashboardOnStartup', true)) {
+  if (vscode.workspace.getConfiguration('agentInspector').get<boolean>('openDashboardOnStartup', false)) {
     showDashboard(context);
   } else {
     scheduleRefresh(0);
@@ -663,14 +685,18 @@ function showDashboard(context: vscode.ExtensionContext): void {
       dashboardUserActiveUntil = 0;
     });
 
-    dashboard.webview.onDidReceiveMessage((message: { command?: string }) => {
+    dashboard.webview.onDidReceiveMessage((message: { command?: string; filePath?: string; lineNumber?: number }) => {
+      if (message.command && !DASHBOARD_COMMANDS.has(message.command) && !['modalOpen', 'modalClosed', 'userActive'].includes(message.command)) {
+        return;
+      }
+
       if (message.command === 'refresh') {
         dashboardModalOpen = false;
         dashboardUserActiveUntil = 0;
         void refreshDashboard(true);
       }
 
-      if (message.command?.startsWith('aiTrustLayer.')) {
+      if (message.command?.startsWith('aiTrustLayer.') && DASHBOARD_COMMANDS.has(message.command)) {
         void vscode.commands.executeCommand(message.command).then(() => refreshDashboard(true));
       }
 
@@ -698,10 +724,33 @@ function showDashboard(context: vscode.ExtensionContext): void {
       if (message.command === 'agentInspector.analyzeLocalVerdict') {
         void analyzeLocalDashboardVerdict();
       }
+
+      if (message.command === 'agentInspector.openUrgentLeak') {
+        void openUrgentLeakLocation(message.filePath, message.lineNumber);
+      }
     });
   }
 
   void refreshDashboard(true);
+}
+
+async function openUrgentLeakLocation(filePath: string | undefined, lineNumber: number | undefined): Promise<void> {
+  if (!filePath) {
+    vscode.window.showWarningMessage('No file location is available for this urgent item.');
+    return;
+  }
+
+  try {
+    const doc = await vscode.workspace.openTextDocument(vscode.Uri.file(filePath));
+    const lineIndex = Math.max(0, (lineNumber || 1) - 1);
+    const range = new vscode.Range(lineIndex, 0, lineIndex, 0);
+    await vscode.window.showTextDocument(doc, {
+      preview: false,
+      selection: range
+    });
+  } catch (error) {
+    vscode.window.showErrorMessage(`Unable to open leak location: ${(error as Error).message}`);
+  }
 }
 
 async function analyzeLocalDashboardVerdict(): Promise<void> {
@@ -719,6 +768,9 @@ async function analyzeLocalDashboardVerdict(): Promise<void> {
       label: item.label,
       source: item.source,
       evidence: item.evidence,
+      filePath: item.filePath,
+      lineNumber: item.lineNumber,
+      snippet: item.snippet,
       suggestedAction: item.action
     })),
     usage: snapshots.map((agent) => ({
@@ -800,7 +852,7 @@ function contextOrThrow(): vscode.ExtensionContext {
 }
 
 async function refreshDashboard(forceWebview = false): Promise<void> {
-  await refreshWorkspaceUrgentPrecheck(forceWebview);
+  await refreshWorkspaceUrgentPrecheck(false);
   await refreshAntigravityStatusSignals();
   const snapshots = getAgentSnapshots();
   updateStatusBar(snapshots);
@@ -2786,6 +2838,7 @@ function estimateTokens(text: string): number {
 }
 
 function renderDashboard(snapshots: AgentSnapshot[], trustLayerHtml: string): string {
+  const nonce = createNonce();
   const activeSnapshots = snapshots.filter((agent) => agent.isActive);
   const totalUsed = activeSnapshots.reduce((sum, agent) => sum + agent.contextPressureTokens, 0);
   const totalRemaining = activeSnapshots.reduce((sum, agent) => sum + agent.remainingTokens, 0);
@@ -2813,6 +2866,7 @@ function renderDashboard(snapshots: AgentSnapshot[], trustLayerHtml: string): st
 <html lang="en">
 <head>
   <meta charset="UTF-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src ${dashboard?.webview.cspSource || 'vscode-resource:'} data:; style-src 'unsafe-inline'; script-src 'nonce-${nonce}';">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Agent Inspector</title>
   <style>
@@ -2861,13 +2915,19 @@ function renderDashboard(snapshots: AgentSnapshot[], trustLayerHtml: string): st
 
     .actions {
       display: flex;
-      flex-wrap: wrap;
+      flex-wrap: nowrap;
       justify-content: flex-end;
       gap: 8px;
+      max-width: 100%;
+      overflow-x: auto;
+      overflow-y: hidden;
+      padding-bottom: 2px;
+      scrollbar-gutter: stable;
     }
 
     button {
       appearance: none;
+      flex: 0 0 auto;
       border: 1px solid color-mix(in srgb, var(--accent, #65d6ad), var(--line) 42%);
       border-radius: 8px;
       background: color-mix(in srgb, var(--accent, #65d6ad), #171a22 80%);
@@ -2905,9 +2965,13 @@ function renderDashboard(snapshots: AgentSnapshot[], trustLayerHtml: string): st
 
     .tabs {
       display: flex;
-      flex-wrap: wrap;
+      flex-wrap: nowrap;
       gap: 8px;
       margin: 0 0 12px;
+      overflow-x: auto;
+      overflow-y: hidden;
+      padding-bottom: 2px;
+      scrollbar-gutter: stable;
     }
 
     .tab-button[aria-selected="true"] {
@@ -3123,8 +3187,26 @@ function renderDashboard(snapshots: AgentSnapshot[], trustLayerHtml: string): st
       border: 1px solid var(--line);
       border-radius: 8px;
       margin: 0 0 12px;
-      padding: 12px;
+      padding: 0;
       background: rgba(255, 255, 255, 0.025);
+      overflow: hidden;
+    }
+
+    .local-verdict > summary {
+      border-top: 0;
+      background: rgba(255, 255, 255, 0.03);
+    }
+
+    .local-verdict-summary {
+      color: var(--muted);
+      font-size: 11px;
+      font-weight: 600;
+      text-transform: none;
+      overflow-wrap: anywhere;
+    }
+
+    .local-verdict-content {
+      padding: 12px;
     }
 
     .module-head {
@@ -3620,7 +3702,7 @@ function renderDashboard(snapshots: AgentSnapshot[], trustLayerHtml: string): st
       </div>
     </div>
   </div>
-  <script>
+  <script nonce="${nonce}">
     const vscode = acquireVsCodeApi();
     const messageDetails = ${jsonForScript(messageDetails)};
     const savedState = vscode.getState() || {};
@@ -3643,7 +3725,11 @@ function renderDashboard(snapshots: AgentSnapshot[], trustLayerHtml: string): st
     };
     document.querySelectorAll('[data-command]').forEach((button) => {
       button.addEventListener('click', () => {
-        vscode.postMessage({ command: button.getAttribute('data-command') });
+        vscode.postMessage({
+          command: button.getAttribute('data-command'),
+          filePath: button.getAttribute('data-file-path') || undefined,
+          lineNumber: button.getAttribute('data-line-number') ? Number(button.getAttribute('data-line-number')) : undefined
+        });
       });
     });
     const activateTab = (tabName) => {
@@ -4235,17 +4321,15 @@ function getPrivacyFindings(agent: AgentSnapshot): PrivacyFinding[] {
   return findings.sort((a, b) => riskWeight(b.risk) - riskWeight(a.risk) || a.label.localeCompare(b.label)).slice(0, 18);
 }
 
-function detectSensitiveText(text: string): Array<Omit<PrivacyFinding, 'source' | 'exposure'>> {
-  if (!text.trim()) {
-    return [];
-  }
+interface SensitiveDetectionRule {
+  label: string;
+  definition: string;
+  risk: PrivacyRisk;
+  pattern: RegExp;
+}
 
-  const rules: Array<{
-    label: string;
-    definition: string;
-    risk: PrivacyRisk;
-    pattern: RegExp;
-  }> = [
+function getSensitiveDetectionRules(): SensitiveDetectionRule[] {
+  return [
     {
       label: 'API key or access token',
       definition: 'Credential-like string used to authenticate to a service. These should never be sent to model providers unless intentionally required.',
@@ -4295,8 +4379,14 @@ function detectSensitiveText(text: string): Array<Omit<PrivacyFinding, 'source' 
       pattern: /\bhttps?:\/\/[^\s"'<>]+/gi
     }
   ];
+}
 
-  return rules.flatMap((rule) => {
+function detectSensitiveText(text: string): Array<Omit<PrivacyFinding, 'source' | 'exposure'>> {
+  if (!text.trim()) {
+    return [];
+  }
+
+  return getSensitiveDetectionRules().flatMap((rule) => {
     const matches = [...text.matchAll(rule.pattern)].slice(0, 3);
     return matches.map((match) => ({
       label: rule.label,
@@ -4305,6 +4395,63 @@ function detectSensitiveText(text: string): Array<Omit<PrivacyFinding, 'source' 
       risk: rule.risk
     }));
   });
+}
+
+function detectSensitiveTextWithLocation(
+  text: string
+): Array<Omit<PrivacyFinding, 'source' | 'exposure'> & { lineNumber: number; snippet: string }> {
+  if (!text.trim()) {
+    return [];
+  }
+
+  const lineStarts = getLineStarts(text);
+  const lines = text.split(/\r?\n/);
+
+  return getSensitiveDetectionRules().flatMap((rule) => {
+    const matches = [...text.matchAll(rule.pattern)].slice(0, 8);
+    return matches.map((match) => {
+      const index = typeof match.index === 'number' ? match.index : 0;
+      const lineNumber = lineNumberForIndex(lineStarts, index);
+      const start = Math.max(0, lineNumber - 2);
+      const end = Math.min(lines.length, lineNumber + 1);
+      const snippet = lines
+        .slice(start, end)
+        .map((line, offset) => `${start + offset + 1}: ${redactEvidence(line)}`)
+        .join('\n');
+      return {
+        label: rule.label,
+        definition: rule.definition,
+        evidence: redactEvidence(match[0]),
+        risk: rule.risk,
+        lineNumber,
+        snippet
+      };
+    });
+  });
+}
+
+function getLineStarts(text: string): number[] {
+  const starts = [0];
+  for (let index = 0; index < text.length; index += 1) {
+    if (text[index] === '\n') {
+      starts.push(index + 1);
+    }
+  }
+  return starts;
+}
+
+function lineNumberForIndex(lineStarts: number[], index: number): number {
+  let low = 0;
+  let high = lineStarts.length - 1;
+  while (low <= high) {
+    const mid = Math.floor((low + high) / 2);
+    if (lineStarts[mid] <= index) {
+      low = mid + 1;
+    } else {
+      high = mid - 1;
+    }
+  }
+  return Math.max(1, high + 1);
 }
 
 function renderPrivacyFindings(findings: PrivacyFinding[]): string {
@@ -4599,6 +4746,9 @@ function renderLocalVerdictPanel(
 ): string {
   const hasModel = model.trim().length > 0;
   const urgentPrecheck = renderUrgentPrecheck(urgentItems);
+  const openState = analyzing ? ' open' : '';
+  const urgentSummary = urgentItems.length > 0 ? `${urgentItems.length} urgent` : 'No urgent leaks';
+  const modelSummary = hasModel ? model : 'No model selected';
   const body = insight
     ? `<div class="subtle">Generated locally with ${escapeHtml(insight.model)} at ${escapeHtml(new Date(insight.timestamp).toLocaleString())}</div>
        ${urgentPrecheck}
@@ -4617,20 +4767,26 @@ function renderLocalVerdictPanel(
        </div>`;
 
   return `
-    <section class="module local-verdict" aria-label="Local LLM final verdict">
-      <div class="module-head">
-        <div>
-          <h2>Local Final Verdict</h2>
-          <div class="subtle">Analyse Usage, Privacy telemetry, Trust Layer signals, and current workspace files with your local model.</div>
-          <div class="subtle">Workspace: ${escapeHtml(workspaceNames)}</div>
+    <details class="module local-verdict"${openState} aria-label="Local LLM final verdict">
+      <summary>
+        <span>Local Final Verdict</span>
+        <span class="local-verdict-summary">${escapeHtml(modelSummary)} · ${escapeHtml(urgentSummary)}</span>
+      </summary>
+      <div class="local-verdict-content">
+        <div class="module-head">
+          <div>
+            <h2>Local Final Verdict</h2>
+            <div class="subtle">Analyse Usage, Privacy telemetry, Trust Layer signals, and current workspace files with your local model.</div>
+            <div class="subtle">Workspace: ${escapeHtml(workspaceNames)}</div>
+          </div>
+          <div class="actions">
+            <button type="button" style="--accent: #7aa8ff" data-command="aiTrustLayer.configureLocalLlm"${analyzing ? ' disabled' : ''}>Select LLM</button>
+            <button type="button" style="--accent: #0f766e" data-command="agentInspector.analyzeLocalVerdict"${hasModel && !analyzing ? '' : ' disabled'}>${analyzing ? 'Analyzing...' : 'Analyse'}</button>
+          </div>
         </div>
-        <div class="actions">
-          <button type="button" style="--accent: #7aa8ff" data-command="aiTrustLayer.configureLocalLlm"${analyzing ? ' disabled' : ''}>Select LLM</button>
-          <button type="button" style="--accent: #0f766e" data-command="agentInspector.analyzeLocalVerdict"${hasModel && !analyzing ? '' : ' disabled'}>${analyzing ? 'Analyzing...' : 'Analyse'}</button>
-        </div>
+        ${body}
       </div>
-      ${body}
-    </section>
+    </details>
   `;
 }
 
@@ -4652,12 +4808,23 @@ function renderUrgentPrecheck(items: UrgentPrecheckItem[]): string {
       </div>
       ${items.slice(0, 8).map((item) => `
         <div class="pill risk-danger">
-          <div class="pill-label">${escapeHtml(item.label)} · ${escapeHtml(item.source)}</div>
-          <div class="pill-value">${escapeHtml(item.evidence)}. ${escapeHtml(item.action)}</div>
+          <div class="pill-label">${escapeHtml(item.label)} · ${escapeHtml(formatUrgentLocation(item))}</div>
+          <div class="pill-value">
+            ${escapeHtml(item.evidence)}. ${escapeHtml(item.action)}
+            ${item.snippet ? `<div class="evidence">${escapeHtml(item.snippet)}</div>` : ''}
+            ${item.filePath ? `<button type="button" style="--accent: #ee6b6e" data-command="agentInspector.openUrgentLeak" data-file-path="${escapeHtml(item.filePath)}" data-line-number="${item.lineNumber || 1}">Open file</button>` : ''}
+          </div>
         </div>
       `).join('')}
     </div>
   `;
+}
+
+function formatUrgentLocation(item: UrgentPrecheckItem): string {
+  if (item.filePath) {
+    return `${item.filePath}${item.lineNumber ? `:${item.lineNumber}` : ''}`;
+  }
+  return item.source;
 }
 
 function renderMarkdownish(input: string): string {
@@ -4773,7 +4940,7 @@ async function scanWorkspaceUrgentItems(folders: readonly vscode.WorkspaceFolder
       return;
     }
 
-    for (const finding of detectSensitiveText(text)) {
+    for (const finding of detectSensitiveTextWithLocation(text)) {
       if (finding.risk !== 'danger') {
         continue;
       }
@@ -4781,7 +4948,10 @@ async function scanWorkspaceUrgentItems(folders: readonly vscode.WorkspaceFolder
         label: finding.label,
         source: `Workspace file: ${filePath}`,
         evidence: finding.evidence,
-        action: urgentActionForFinding(finding.label)
+        action: urgentActionForFinding(finding.label),
+        filePath,
+        lineNumber: finding.lineNumber,
+        snippet: finding.snippet
       });
     }
   };
@@ -4907,6 +5077,10 @@ function jsonForScript(value: unknown): string {
     .replace(/&/g, '\\u0026')
     .replace(/\u2028/g, '\\u2028')
     .replace(/\u2029/g, '\\u2029');
+}
+
+function createNonce(): string {
+  return `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 12)}`;
 }
 
 function formatTokenCount(value: number): string {

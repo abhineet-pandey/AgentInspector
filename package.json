@@ -4,6 +4,7 @@
   "description": "Monitor AI coding agent context, visible files, token usage, and trust signals in VS Code-compatible editors.",
   "version": "0.0.1",
   "publisher": "agent-inspector",
+  "icon": "media/icon.png",
   "license": "MIT",
   "repository": {
     "type": "git",
@@ -33,7 +34,6 @@
     "trust"
   ],
   "activationEvents": [
-    "onStartupFinished",
     "onCommand:agentInspector.showDashboard",
     "onCommand:agentInspector.refresh",
     "onCommand:agentInspector.startSession",
@@ -60,6 +60,16 @@
     "onCommand:aiTrustLayer.openCurrentRules",
     "onCommand:aiTrustLayer.showCustomRuleFormat"
   ],
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": "limited",
+      "description": "Agent Inspector can open its dashboard in untrusted workspaces, but project scans, local usage-log discovery, process probing, and Safe Agent edits should only be used after trusting the workspace."
+    },
+    "virtualWorkspaces": {
+      "supported": false,
+      "description": "Agent Inspector requires local filesystem, terminal, and process access for project scans, usage-log discovery, and Safe Agent workflows."
+    }
+  },
   "main": "./dist/extension.js",
   "contributes": {
     "commands": [
@@ -262,7 +272,7 @@
         },
         "agentInspector.openDashboardOnStartup": {
           "type": "boolean",
-          "default": true,
+          "default": false,
           "description": "Open the Agent Inspector dashboard automatically when the extension activates."
         },
         "agentInspector.autoRefreshSeconds": {
@@ -573,6 +583,18 @@
         },
         {
           "command": "aiTrustLayer.openCurrentRules"
+        },
+        {
+          "command": "aiTrustLayer.showCustomRuleFormat"
+        },
+        {
+          "command": "aiTrustLayer.exportCustomRules"
+        },
+        {
+          "command": "aiTrustLayer.exportDefaultCustomRules"
+        },
+        {
+          "command": "aiTrustLayer.importCustomRules"
         }
       ]
     }
@@ -580,6 +602,8 @@
   "scripts": {
     "compile": "tsc -p ./",
     "watch": "tsc -watch -p ./",
+    "verify:publishers": "node scripts/verify-publishers.js",
+    "prepublish:check": "npm run verify:publishers && npm run compile && npm run package",
     "package": "vsce package",
     "package:ovsx": "vsce package",
     "publish:ovsx": "ovsx publish agent-inspector-0.0.1.vsix"

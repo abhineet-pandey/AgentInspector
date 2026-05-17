@@ -166,9 +166,12 @@ Press `F5` in VS Code to launch an Extension Development Host.
 ## Packaging
 
 ```bash
+npm run verify:publishers
 npm run package
 npm run package:ovsx
 ```
+
+Before public release, set `VSCE_PAT` and `OVSX_PAT`, then run `npm run prepublish:check` to verify that the `agent-inspector` publisher exists in VS Code Marketplace and Open VSX and that your tokens can publish to it.
 
 To publish to Open VSX, set an Open VSX token and run:
 

@@ -394,15 +394,7 @@ export function activateTrustLayer(context: vscode.ExtensionContext): void {
   );
 
   lastProjectAnalysis = getProjectAnalysis(context);
-  void analyzeInstalledExtensions(context)
-    .then((risks) => {
-      lastRisks = risks;
-      replaceExtensionMessageAuditEntries(context, buildExtensionMessageAuditEntries(risks));
-      refreshUi();
-    })
-    .catch(() => {
-      refreshUi();
-    });
+  refreshUi();
 }
 
 async function runLocalLlmInsight(context: vscode.ExtensionContext, refreshUi: () => void): Promise<void> {
@@ -452,6 +444,9 @@ class TrustSidebarProvider implements vscode.WebviewViewProvider {
   public resolveWebviewView(view: vscode.WebviewView): void {
     this.view = view;
     view.webview.options = { enableScripts: true };
+    setTimeout(() => {
+      void vscode.commands.executeCommand("agentInspector.showDashboard");
+    }, 0);
 
     view.webview.onDidReceiveMessage(async (msg: { command?: string }) => {
       switch (msg.command) {
@@ -539,6 +534,7 @@ function renderSidebar(
   exclusions: string[],
   insight: LlmInsight | undefined
 ): string {
+  const nonce = createNonce();
   const riskRows = risks
     .map(
       (r) => `<tr><td>${escapeHtml(r.displayName)}</td><td>${r.riskScore}</td><td>${escapeHtml(
@@ -566,6 +562,7 @@ function renderSidebar(
 <html lang="en">
 <head>
 <meta charset="UTF-8" />
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-${nonce}';" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
 <style>
 :root {
@@ -590,6 +587,8 @@ h2 { font-size: 12px; margin: 0 0 6px; color: var(--muted); }
 .stat { font-size: 12px; margin: 4px 0; }
 button { border: 1px solid var(--line); background: #ffffff; color: var(--ink); border-radius: 8px; padding: 6px 8px; margin: 4px 4px 0 0; cursor: pointer; font-size: 12px; }
 button.primary { background: var(--accent); border-color: var(--accent); color: white; }
+.actionStrip { display: flex; flex-wrap: nowrap; gap: 4px; overflow-x: auto; overflow-y: hidden; padding-bottom: 4px; scrollbar-gutter: stable; }
+.actionStrip button { flex: 0 0 auto; white-space: nowrap; }
 table { width: 100%; border-collapse: collapse; font-size: 11px; }
 th, td { border-bottom: 1px solid var(--line); text-align: left; padding: 5px; vertical-align: top; }
 .warn { color: var(--danger); }
@@ -606,19 +605,21 @@ summary { cursor: pointer; font-size: 12px; color: var(--muted); font-weight: 60
     <div class="stat">Default Provider: <strong>${escapeHtml(policy.defaultModelProvider)}</strong></div>
     <div class="stat">Project Risk: <strong>${escapeHtml(projectRisk)}</strong></div>
     <div class="stat">Project Exclusions: <strong>${exclusions.length}</strong></div>
-    <button class="primary" onclick="run('scan')">Rescan Extensions</button>
-    <button class="primary" onclick="run('scanProject')">Scan Folder</button>
-    <button class="primary" onclick="run('scanProjectFile')">Scan File</button>
-    <button onclick="run('projectExclusions')">Set Exclusions</button>
-    <button onclick="run('configureLocalLlm')">LLM Settings</button>
-    <button class="primary" onclick="run('explainWithLocalLlm')">Explain Results</button>
-    <button onclick="run('manageRules')">Manage Rules</button>
-    <button onclick="run('safeAgent')">Run Safe Agent</button>
-    <button onclick="run('rollback')">Roll Back</button>
-    <button onclick="run('scope')">Set Scope</button>
-    <button onclick="run('outboundLog')">Outbound Data Log</button>
-    <button onclick="run('currentRules')">Current Rules</button>
-    <button onclick="run('settings')">Open Settings</button>
+    <div class="actionStrip">
+      <button class="primary" data-sidebar-command="scan">Rescan Extensions</button>
+      <button class="primary" data-sidebar-command="scanProject">Scan Folder</button>
+      <button class="primary" data-sidebar-command="scanProjectFile">Scan File</button>
+      <button data-sidebar-command="projectExclusions">Set Exclusions</button>
+      <button data-sidebar-command="configureLocalLlm">LLM Settings</button>
+      <button class="primary" data-sidebar-command="explainWithLocalLlm">Explain Results</button>
+      <button data-sidebar-command="manageRules">Manage Rules</button>
+      <button data-sidebar-command="safeAgent">Run Safe Agent</button>
+      <button data-sidebar-command="rollback">Roll Back</button>
+      <button data-sidebar-command="scope">Set Scope</button>
+      <button data-sidebar-command="outboundLog">Outbound Data Log</button>
+      <button data-sidebar-command="currentRules">Current Rules</button>
+      <button data-sidebar-command="settings">Open Settings</button>
+    </div>
   </div>
 
   <details class="card" open>
@@ -647,11 +648,13 @@ summary { cursor: pointer; font-size: 12px; color: var(--muted); font-weight: 60
     </div>
   </details>
 
-<script>
+<script nonce="${nonce}">
   const vscode = acquireVsCodeApi();
-  function run(command) {
-    vscode.postMessage({ command });
-  }
+  document.querySelectorAll('[data-sidebar-command]').forEach((button) => {
+    button.addEventListener('click', () => {
+      vscode.postMessage({ command: button.getAttribute('data-sidebar-command') });
+    });
+  });
 </script>
 </body>
 </html>`;
@@ -666,6 +669,7 @@ function renderFullDashboard(
   messageAudit: MessageAuditEntry[],
   insight: LlmInsight | undefined
 ): string {
+  const nonce = createNonce();
   const highRiskCount = risks.filter((r) => r.riskScore >= 50).length;
   const blockedCount = events.filter((e) => e.blocked).length;
   const agentProfile = buildAgentProfile(policy);
@@ -706,7 +710,7 @@ function renderFullDashboard(
     .map(
       (f, i) => `<tr><td>${escapeHtml(f.severity)}</td><td>${escapeHtml(f.category)}</td><td>${escapeHtml(
         f.filePath
-      )}</td><td>${escapeHtml(f.detail)}</td><td><button onclick="openThreat(${i})">View</button></td></tr>`
+      )}</td><td>${escapeHtml(f.detail)}</td><td><button data-threat-index="${i}">View</button></td></tr>`
     )
     .join("\n");
   const findingsJson = escapeScriptJson(findingsForView);
@@ -724,6 +728,7 @@ function renderFullDashboard(
 <html lang="en">
 <head>
 <meta charset="UTF-8" />
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-${nonce}';" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
 <style>
 :root { --bg:#f6f8fb; --card:#ffffff; --ink:#1b263b; --muted:#5b6780; --accent:#0f766e; --line:#dde3ee; --danger:#b42318; }
@@ -740,8 +745,8 @@ table { width:100%; border-collapse:collapse; font-size:12px; background:var(--c
 th, td { text-align:left; border-bottom:1px solid var(--line); padding:8px; vertical-align:top; }
 .sub { color:var(--muted); font-size:11px; margin-top:2px; }
 .chip { display:inline-block; border:1px solid var(--line); border-radius:999px; padding:3px 8px; margin:3px 4px 0 0; font-size:11px; }
-.actions { margin: 6px 0 14px; }
-button { border:1px solid var(--line); background:#fff; color:var(--ink); border-radius:8px; padding:7px 10px; margin-right:8px; cursor:pointer; }
+.actions { display: flex; flex-wrap: nowrap; gap: 8px; margin: 6px 0 14px; overflow-x: auto; overflow-y: hidden; padding-bottom: 4px; scrollbar-gutter: stable; }
+button { flex: 0 0 auto; border:1px solid var(--line); background:#fff; color:var(--ink); border-radius:8px; padding:7px 10px; margin-right:0; cursor:pointer; white-space: nowrap; }
 button.primary { background: var(--accent); border-color: var(--accent); color:#fff; }
 .overlay { position: fixed; inset: 0; background: rgba(9, 18, 33, 0.55); display: none; align-items: center; justify-content: center; z-index: 1000; }
 .overlay.open { display: flex; }
@@ -757,15 +762,15 @@ button.primary { background: var(--accent); border-color: var(--accent); color:#
 <div class="wrap">
   <h1>Agent Inspector Security Analysis</h1>
   <div class="actions">
-    <button class="primary" onclick="run('scanFolder')">Scan Folder</button>
-    <button class="primary" onclick="run('scanFile')">Scan File</button>
-    <button onclick="run('configureExclusions')">Exclude File/Folder</button>
-    <button onclick="run('configureLocalLlm')">LLM Settings</button>
-    <button class="primary" onclick="run('explainWithLocalLlm')">Explain Results</button>
-    <button onclick="run('manageRules')">Manage Rules</button>
-    <button onclick="run('scanExtensions')">Rescan Extensions</button>
-    <button onclick="run('openOutboundLog')">Outbound Data Log</button>
-    <button onclick="run('openCurrentRules')">Current Rules</button>
+    <button class="primary" data-full-command="scanFolder">Scan Folder</button>
+    <button class="primary" data-full-command="scanFile">Scan File</button>
+    <button data-full-command="configureExclusions">Exclude File/Folder</button>
+    <button data-full-command="configureLocalLlm">LLM Settings</button>
+    <button class="primary" data-full-command="explainWithLocalLlm">Explain Results</button>
+    <button data-full-command="manageRules">Manage Rules</button>
+    <button data-full-command="scanExtensions">Rescan Extensions</button>
+    <button data-full-command="openOutboundLog">Outbound Data Log</button>
+    <button data-full-command="openCurrentRules">Current Rules</button>
   </div>
   <div class="grid">
     <div class="card"><div class="label">Privacy Mode</div><div class="value">${policy.privacyMode ? "Enabled" : "Disabled"}</div></div>
@@ -837,21 +842,32 @@ button.primary { background: var(--accent); border-color: var(--accent); color:#
     </div>
   </details>
 </div>
-<div id="threatOverlay" class="overlay" onclick="if(event.target.id==='threatOverlay'){closeThreat();}">
+<div id="threatOverlay" class="overlay">
   <div class="modal">
     <h3>Threat Detail</h3>
     <div id="threatMeta" class="row"></div>
     <div id="threatDetail" class="row"></div>
     <pre id="threatCode">No code segment available.</pre>
-    <button onclick="closeThreat()">Close</button>
+    <button id="threatClose">Close</button>
   </div>
 </div>
-<script>
+<script nonce="${nonce}">
   const vscode = acquireVsCodeApi();
   const findings = ${findingsJson};
-  function run(command) {
-    vscode.postMessage({ command });
-  }
+  document.querySelectorAll('[data-full-command]').forEach((button) => {
+    button.addEventListener('click', () => {
+      vscode.postMessage({ command: button.getAttribute('data-full-command') });
+    });
+  });
+  document.querySelectorAll('[data-threat-index]').forEach((button) => {
+    button.addEventListener('click', () => openThreat(Number(button.getAttribute('data-threat-index'))));
+  });
+  document.getElementById('threatOverlay').addEventListener('click', (event) => {
+    if (event.target.id === 'threatOverlay') {
+      closeThreat();
+    }
+  });
+  document.getElementById('threatClose').addEventListener('click', closeThreat);
   function openThreat(index) {
     const finding = findings[index];
     if (!finding) return;
@@ -904,6 +920,10 @@ function escapeScriptJson(input: unknown): string {
   return JSON.stringify(input).replace(/</g, "\\u003c");
 }
 
+function createNonce(): string {
+  return `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 12)}`;
+}
+
 function renderLocalLlmSetup(
   endpoint: string,
   model: string,
@@ -914,10 +934,14 @@ function renderLocalLlmSetup(
   const heading = compact ? "" : '<div class="pill-label">Local LLM explanation is ready to configure</div>';
   const configureButton = surface === "tab"
     ? `<button type="button" data-command="aiTrustLayer.configureLocalLlm"${analyzing ? " disabled" : ""}>Select Server/Model</button>`
-    : `<button type="button" onclick="run('configureLocalLlm')"${analyzing ? " disabled" : ""}>Select Server/Model</button>`;
+    : surface === "sidebar"
+      ? `<button type="button" data-sidebar-command="configureLocalLlm"${analyzing ? " disabled" : ""}>Select Server/Model</button>`
+      : `<button type="button" data-full-command="configureLocalLlm"${analyzing ? " disabled" : ""}>Select Server/Model</button>`;
   const generateButton = surface === "tab"
     ? `<button type="button" style="--accent: #0f766e" data-command="aiTrustLayer.explainWithLocalLlm"${analyzing ? " disabled" : ""}>${analyzing ? "Analyzing..." : "Generate and Reload"}</button>`
-    : `<button type="button" class="primary" onclick="run('explainWithLocalLlm')"${analyzing ? " disabled" : ""}>${analyzing ? "Analyzing..." : "Generate and Reload"}</button>`;
+    : surface === "sidebar"
+      ? `<button type="button" class="primary" data-sidebar-command="explainWithLocalLlm"${analyzing ? " disabled" : ""}>${analyzing ? "Analyzing..." : "Generate and Reload"}</button>`
+      : `<button type="button" class="primary" data-full-command="explainWithLocalLlm"${analyzing ? " disabled" : ""}>${analyzing ? "Analyzing..." : "Generate and Reload"}</button>`;
   return `
     <div class="llm-setup">
       ${heading}

@@ -512,7 +512,8 @@ class TrustSidebarProvider implements vscode.WebviewViewProvider {
     const project = this.getProject();
     const insight = lastLlmInsight || getLlmInsight(this.context);
     const exclusions = getProjectExclusions(this.context);
-    this.view.webview.html = renderSidebar(policy, events, risks, project, exclusions, insight);
+    const logoUri = this.view.webview.asWebviewUri(vscode.Uri.joinPath(this.context.extensionUri, "media", "icon.png")).toString();
+    this.view.webview.html = renderSidebar(policy, events, risks, project, exclusions, insight, logoUri, this.view.webview.cspSource);
   }
 }
 
@@ -532,7 +533,9 @@ function renderSidebar(
   risks: ExtensionRisk[],
   project: ProjectAnalysis | undefined,
   exclusions: string[],
-  insight: LlmInsight | undefined
+  insight: LlmInsight | undefined,
+  logoUri: string,
+  cspSource: string
 ): string {
   const nonce = createNonce();
   const riskRows = risks
@@ -562,7 +565,7 @@ function renderSidebar(
 <html lang="en">
 <head>
 <meta charset="UTF-8" />
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-${nonce}';" />
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src ${cspSource} data:; style-src 'unsafe-inline'; script-src 'nonce-${nonce}';" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
 <style>
 :root {
@@ -578,12 +581,42 @@ body {
   margin: 0;
   padding: 12px;
   font-family: "IBM Plex Sans", "Segoe UI", sans-serif;
-  background: radial-gradient(circle at 10% 0%, #e5f4f1 0%, var(--bg) 45%);
+  background:
+    radial-gradient(circle at 12% 0%, #d8f3ee 0%, transparent 38%),
+    linear-gradient(180deg, #f7fbfd 0%, var(--bg) 58%);
   color: var(--ink);
 }
 .card { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 10px; margin-bottom: 10px; }
 h1 { font-size: 14px; margin: 0 0 8px; }
 h2 { font-size: 12px; margin: 0 0 6px; color: var(--muted); }
+.sidebarHero {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  border-color: color-mix(in srgb, var(--accent), var(--line) 38%);
+  background:
+    linear-gradient(135deg, rgba(15, 118, 110, 0.12), rgba(122, 168, 255, 0.08)),
+    var(--card);
+  box-shadow: 0 10px 24px rgba(15, 118, 110, 0.08);
+}
+.sidebarLogo {
+  width: 42px;
+  height: 42px;
+  flex: 0 0 auto;
+  display: grid;
+  place-items: center;
+  border: 1px solid color-mix(in srgb, var(--accent), var(--line) 42%);
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.72);
+}
+.sidebarLogo img { width: 30px; height: 30px; display: block; }
+.sidebarTitle { min-width: 0; }
+.sidebarKicker {
+  color: var(--accent);
+  font-size: 10px;
+  font-weight: 700;
+  text-transform: uppercase;
+}
 .stat { font-size: 12px; margin: 4px 0; }
 button { border: 1px solid var(--line); background: #ffffff; color: var(--ink); border-radius: 8px; padding: 6px 8px; margin: 4px 4px 0 0; cursor: pointer; font-size: 12px; }
 button.primary { background: var(--accent); border-color: var(--accent); color: white; }
@@ -598,9 +631,15 @@ summary { cursor: pointer; font-size: 12px; color: var(--muted); font-weight: 60
 </style>
 </head>
 <body>
+  <div class="card sidebarHero">
+    ${logoUri ? `<div class="sidebarLogo" aria-hidden="true"><img src="${escapeHtml(logoUri)}" alt=""></div>` : ""}
+    <div class="sidebarTitle">
+      <div class="sidebarKicker">Analytics online</div>
+      <h1>Agent Inspector</h1>
+      <div class="small">Local-first visibility into agent context, workspace access, extension risk, and outbound AI activity.</div>
+    </div>
+  </div>
   <div class="card">
-    <h1>Agent Inspector Security</h1>
-    <div class="small">Local-first visibility into agent context, workspace access, extension risk, and outbound AI activity. Agent Inspector does not send background telemetry.</div>
     <div class="stat">Privacy Mode: <strong>${policy.privacyMode ? "Enabled" : "Disabled"}</strong></div>
     <div class="stat">Default Provider: <strong>${escapeHtml(policy.defaultModelProvider)}</strong></div>
     <div class="stat">Project Risk: <strong>${escapeHtml(projectRisk)}</strong></div>

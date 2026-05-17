@@ -2839,6 +2839,7 @@ function estimateTokens(text: string): number {
 
 function renderDashboard(snapshots: AgentSnapshot[], trustLayerHtml: string): string {
   const nonce = createNonce();
+  const logoUri = dashboard?.webview.asWebviewUri(vscode.Uri.joinPath(extensionContext.extensionUri, 'media', 'icon.png')).toString() || '';
   const activeSnapshots = snapshots.filter((agent) => agent.isActive);
   const totalUsed = activeSnapshots.reduce((sum, agent) => sum + agent.contextPressureTokens, 0);
   const totalRemaining = activeSnapshots.reduce((sum, agent) => sum + agent.remainingTokens, 0);
@@ -2908,9 +2909,116 @@ function renderDashboard(snapshots: AgentSnapshot[], trustLayerHtml: string): st
       display: flex;
       justify-content: space-between;
       gap: 16px;
-      align-items: flex-end;
-      padding-bottom: 14px;
-      border-bottom: 1px solid var(--line);
+      align-items: center;
+      padding: 16px;
+      border: 1px solid color-mix(in srgb, var(--green), var(--line) 72%);
+      border-radius: 8px;
+      background:
+        linear-gradient(135deg, rgba(85, 196, 139, 0.12), rgba(122, 168, 255, 0.08) 45%, rgba(238, 107, 110, 0.04)),
+        color-mix(in srgb, var(--panel), transparent 4%);
+      box-shadow:
+        inset 0 1px 0 rgba(255, 255, 255, 0.06),
+        0 16px 42px rgba(0, 0, 0, 0.22);
+      overflow: hidden;
+      position: relative;
+    }
+
+    header::before {
+      content: "";
+      position: absolute;
+      inset: -80px auto auto -70px;
+      width: 180px;
+      height: 180px;
+      border-radius: 50%;
+      background: rgba(85, 196, 139, 0.18);
+      filter: blur(28px);
+      pointer-events: none;
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 13px;
+      min-width: 0;
+      position: relative;
+      z-index: 1;
+    }
+
+    .brand-mark {
+      width: 58px;
+      height: 58px;
+      flex: 0 0 auto;
+      display: grid;
+      place-items: center;
+      border: 1px solid color-mix(in srgb, var(--green), var(--line) 35%);
+      border-radius: 8px;
+      background:
+        linear-gradient(145deg, rgba(255, 255, 255, 0.11), rgba(255, 255, 255, 0.015)),
+        rgba(14, 16, 22, 0.58);
+      box-shadow:
+        inset 0 1px 0 rgba(255, 255, 255, 0.12),
+        0 12px 28px rgba(85, 196, 139, 0.16);
+    }
+
+    .brand-mark img {
+      width: 42px;
+      height: 42px;
+      display: block;
+      filter: drop-shadow(0 4px 10px rgba(85, 196, 139, 0.25));
+    }
+
+    .brand-copy {
+      min-width: 0;
+    }
+
+    .brand-kicker {
+      display: inline-flex;
+      align-items: center;
+      min-height: 20px;
+      padding: 0 7px;
+      margin-bottom: 6px;
+      border: 1px solid color-mix(in srgb, var(--green), var(--line) 48%);
+      border-radius: 999px;
+      color: #a8edc9;
+      background: rgba(85, 196, 139, 0.08);
+      font-size: 10px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0;
+      white-space: nowrap;
+    }
+
+    .brand-title-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .brand-status {
+      color: var(--muted);
+      font-size: 11px;
+      font-weight: 650;
+      border: 1px solid var(--line);
+      border-radius: 999px;
+      padding: 3px 7px;
+      background: rgba(255, 255, 255, 0.035);
+    }
+
+    header .subtle {
+      max-width: 680px;
+      color: color-mix(in srgb, var(--soft), var(--muted) 28%);
+    }
+
+    header .actions {
+      position: relative;
+      z-index: 1;
+    }
+
+    header .badge {
+      border-color: color-mix(in srgb, var(--green), var(--line) 35%);
+      box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06);
+    }
     }
 
     .actions {
@@ -3596,6 +3704,20 @@ function renderDashboard(snapshots: AgentSnapshot[], trustLayerHtml: string): st
         display: grid;
       }
 
+      .brand {
+        align-items: flex-start;
+      }
+
+      .brand-mark {
+        width: 50px;
+        height: 50px;
+      }
+
+      .brand-mark img {
+        width: 36px;
+        height: 36px;
+      }
+
       .actions {
         justify-content: flex-start;
       }
@@ -3632,9 +3754,16 @@ function renderDashboard(snapshots: AgentSnapshot[], trustLayerHtml: string): st
 <body>
   <main>
     <header>
-      <div>
-        <h1>Agent Inspector</h1>
+      <div class="brand">
+        ${logoUri ? `<div class="brand-mark" aria-hidden="true"><img src="${escapeHtml(logoUri)}" alt=""></div>` : ''}
+        <div class="brand-copy">
+        <div class="brand-kicker">Local security analytics</div>
+        <div class="brand-title-row">
+          <h1>Agent Inspector</h1>
+          <span class="brand-status">${activeSnapshots.length} active</span>
+        </div>
         <div class="subtle">Token usage for agents detected in this IDE. Updated ${escapeHtml(updatedAt)}.</div>
+        </div>
       </div>
       <div class="actions">
         <button type="button" style="--accent: #65d6ad" data-command="refresh">Refresh</button>

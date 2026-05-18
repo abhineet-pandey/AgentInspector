@@ -3,7 +3,10 @@
   "displayName": "Agent Inspector",
   "description": "Monitor AI coding agent context, visible files, token usage, and trust signals in VS Code-compatible editors.",
   "version": "0.0.1",
-  "publisher": "agent-inspector",
+  "publisher": "AbhineetPandey003",
+  "openvsx": {
+    "namespace": "abhineet-pandey"
+  },
   "icon": "media/icon.png",
   "license": "MIT",
   "repository": {
@@ -238,15 +241,9 @@
             "opencode",
             "openclaw",
             "goose",
-            "continue",
-            "tabby",
             "gemini",
             "gpt-oss",
             "gpt oss",
-            "ollama",
-            "llama",
-            "qwen",
-            "mistral",
             "cursor",
             "antigravity"
           ],
@@ -603,10 +600,10 @@
     "compile": "tsc -p ./",
     "watch": "tsc -watch -p ./",
     "verify:publishers": "node scripts/verify-publishers.js",
-    "prepublish:check": "npm run verify:publishers && npm run compile && npm run package",
+    "prepublish:check": "npm run verify:publishers && npm run compile && npm run package && npm run package:ovsx",
     "package": "vsce package",
-    "package:ovsx": "vsce package",
-    "publish:ovsx": "ovsx publish agent-inspector-0.0.1.vsix"
+    "package:ovsx": "npm run compile && node scripts/package-ovsx.js",
+    "publish:ovsx": "npm run package:ovsx && ovsx publish agent-inspector-0.0.1-openvsx.vsix"
   },
   "devDependencies": {
     "@types/node": "^22.15.0",

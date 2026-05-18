@@ -6,14 +6,23 @@ const path = require("path");
 
 const root = path.resolve(__dirname, "..");
 const manifest = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8"));
-const publisher = String(manifest.publisher || "").trim();
+const vscodePublisher = String(process.env.VSCE_PUBLISHER || manifest.publisher || "").trim();
+const openVsxNamespace = String(process.env.OVSX_NAMESPACE || manifest.openvsx?.namespace || manifest.publisher || "").trim();
 
-if (!publisher) {
+if (!vscodePublisher) {
   fail("package.json is missing the required publisher field.");
 }
 
-if (["publisher", "your-publisher", "agent-inspector-placeholder"].includes(publisher.toLowerCase())) {
-  fail(`package.json publisher "${publisher}" looks like a placeholder.`);
+if (!openVsxNamespace) {
+  fail("package.json is missing openvsx.namespace, or OVSX_NAMESPACE is not set.");
+}
+
+if (isPlaceholder(vscodePublisher)) {
+  fail(`VS Code Marketplace publisher "${vscodePublisher}" looks like a placeholder.`);
+}
+
+if (isPlaceholder(openVsxNamespace)) {
+  fail(`Open VSX namespace "${openVsxNamespace}" looks like a placeholder.`);
 }
 
 const vscePat = process.env.VSCE_PAT;
@@ -27,20 +36,24 @@ if (!ovsxPat) {
   fail("Set OVSX_PAT to an Open VSX token with publish rights for this namespace.");
 }
 
-run("npx", ["vsce", "verify-pat", publisher, "--pat", vscePat], "VS Code Marketplace publisher");
-run("npx", ["ovsx", "--pat", ovsxPat, "verify-pat", publisher], "Open VSX namespace");
+run("npx", ["vsce", "verify-pat", vscodePublisher, "--pat", vscePat], "VS Code Marketplace publisher", vscodePublisher);
+run("npx", ["ovsx", "--pat", ovsxPat, "verify-pat", openVsxNamespace], "Open VSX namespace", openVsxNamespace);
 
-console.log(`Publisher checks passed for "${publisher}".`);
+console.log(`Publisher checks passed: VS Code Marketplace "${vscodePublisher}", Open VSX "${openVsxNamespace}".`);
 
-function run(command, args, label) {
+function run(command, args, label, id) {
   try {
     execFileSync(command, args, {
       cwd: root,
       stdio: "inherit"
     });
   } catch {
-    fail(`${label} verification failed for "${publisher}". Confirm the namespace exists and your token has publish rights.`);
+    fail(`${label} verification failed for "${id}". Confirm the publisher/namespace exists and your token has publish rights.`);
   }
+}
+
+function isPlaceholder(value) {
+  return ["publisher", "your-publisher", "agent-inspector-placeholder", "agent-inspector"].includes(value.toLowerCase());
 }
 
 function fail(message) {

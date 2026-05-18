@@ -267,11 +267,11 @@ let lastAntigravityStatusDiagnostic: SourceDiagnostic | undefined;
 const AGENT_PROFILES: AgentProfile[] = [
   {
     id: 'claude',
-    name: 'Claude',
-    modelHint: 'Claude agent / Claude Code',
+    name: 'Claude Code',
+    modelHint: 'Claude Code agent',
     contextWindow: 200000,
-    keywords: ['claude', 'anthropic'],
-    extensionKeywords: ['claude', 'anthropic'],
+    keywords: ['claude'],
+    extensionKeywords: ['claude'],
     accent: '#ff9f6e',
     explanation: 'Tracks Claude-like terminal or manual sessions, then estimates visible workspace context against a 200k token window.'
   },
@@ -280,55 +280,45 @@ const AGENT_PROFILES: AgentProfile[] = [
     name: 'Codex',
     modelHint: 'OpenAI Codex / ChatGPT agent',
     contextWindow: 128000,
-    keywords: ['codex', 'openai', 'chatgpt', 'gpt-5'],
-    extensionKeywords: ['codex', 'openai.chatgpt', 'chatgpt', 'openai'],
+    keywords: ['codex', 'chatgpt'],
+    extensionKeywords: ['codex', 'openai.chatgpt', 'chatgpt'],
     accent: '#65d6ad',
     explanation: 'Tracks Codex/OpenAI agent sessions and estimates consumed context from open editor documents plus session activity.'
   },
   {
     id: 'gemini',
-    name: 'Gemini',
-    modelHint: 'Gemini CLI / coding agent',
+    name: 'Gemini CLI',
+    modelHint: 'Gemini CLI coding agent',
     contextWindow: 1000000,
-    keywords: ['gemini', 'google'],
-    extensionKeywords: ['gemini', 'google', 'cloudcode', 'cloud code'],
+    keywords: ['gemini'],
+    extensionKeywords: ['gemini', 'cloudcode', 'cloud code'],
     accent: '#7aa8ff',
     explanation: 'Tracks Gemini-like sessions with a large-context profile so long files show a more realistic remaining budget.'
   },
   {
     id: 'gpt-oss',
-    name: 'GPT-OSS',
+    name: 'GPT-OSS Local Agent',
     modelHint: 'Local/open model agent',
     contextWindow: 128000,
-    keywords: ['gpt-oss', 'gpt oss', 'oss', 'llama', 'qwen', 'mistral'],
-    extensionKeywords: ['gpt-oss', 'gpt oss', 'llama', 'qwen', 'mistral'],
+    keywords: ['gpt-oss', 'gpt oss'],
+    extensionKeywords: ['gpt-oss', 'gpt oss'],
     accent: '#c084fc',
-    explanation: 'Tracks local or open-weight agent terminals and uses the configured token estimator for consumed context.'
-  },
-  {
-    id: 'ollama',
-    name: 'Ollama',
-    modelHint: 'Ollama local LLM server',
-    contextWindow: 128000,
-    keywords: ['ollama', 'llama', 'qwen', 'mistral', 'codellama', 'deepseek-coder'],
-    extensionKeywords: ['ollama', 'llama', 'qwen', 'mistral', 'codellama', 'deepseek-coder'],
-    accent: '#34d399',
-    explanation: 'Shows the configured local Ollama model and any matching local model terminal or extension signal.'
+    explanation: 'Tracks GPT-OSS-backed local agent sessions and uses the configured token estimator for consumed context.'
   },
   {
     id: 'openclaw',
-    name: 'OpenClaw / OpenCode',
+    name: 'OpenClaw / OpenCode Agent',
     modelHint: 'Local coding agent',
     contextWindow: 128000,
-    keywords: ['openclaw', 'open claw', 'opencode', 'open code', 'goose', 'continue', 'tabby'],
-    extensionKeywords: ['openclaw', 'open claw', 'opencode', 'open code', 'goose', 'continue', 'tabby'],
+    keywords: ['openclaw', 'open claw', 'opencode', 'open code', 'goose'],
+    extensionKeywords: ['openclaw', 'open claw', 'opencode', 'open code', 'goose'],
     accent: '#22d3ee',
-    explanation: 'Tracks OpenClaw/OpenCode-style local coding agents and similar local-first coding assistants when detected.'
+    explanation: 'Tracks OpenClaw/OpenCode-style local coding agents when detected.'
   },
   {
     id: 'copilot',
-    name: 'Copilot',
-    modelHint: 'GitHub Copilot chat/agent',
+    name: 'GitHub Copilot Agent',
+    modelHint: 'GitHub Copilot agent mode',
     contextWindow: 128000,
     keywords: ['copilot', 'github copilot'],
     extensionKeywords: ['copilot', 'github.copilot'],
@@ -337,8 +327,8 @@ const AGENT_PROFILES: AgentProfile[] = [
   },
   {
     id: 'cursor',
-    name: 'Cursor',
-    modelHint: 'Cursor-style coding agent',
+    name: 'Cursor Agent',
+    modelHint: 'Cursor agent mode',
     contextWindow: 128000,
     keywords: ['cursor'],
     extensionKeywords: ['cursor'],
@@ -357,13 +347,13 @@ const AGENT_PROFILES: AgentProfile[] = [
   },
   {
     id: 'antigravity',
-    name: 'Antigravity',
-    modelHint: 'Antigravity or similar app',
+    name: 'Antigravity Agents',
+    modelHint: 'Google Antigravity agent sessions',
     contextWindow: 128000,
     keywords: ['antigravity'],
-    extensionKeywords: ['antigravity', 'google'],
+    extensionKeywords: ['antigravity'],
     accent: '#f472b6',
-    explanation: 'Tracks Antigravity-named sessions when present. If its extension does not expose token telemetry, usage remains estimated.'
+    explanation: 'Tracks agents running inside Google Antigravity. Antigravity is the agentic IDE/platform; token usage remains estimated unless local metadata is available.'
   }
 ];
 
@@ -906,7 +896,6 @@ function contextReserveColor(remainingPercent: number): string {
 
 function getAgentSnapshots(): AgentSnapshot[] {
   const config = vscode.workspace.getConfiguration('agentInspector');
-  const policy = getPolicy(extensionContext);
   const includeOpenDocuments = config.get<boolean>('includeOpenDocuments', true);
   const showUninstalledAgents = config.get<boolean>('showUninstalledAgents', false);
   const showWorkspaceEstimateForInstalledAgents = config.get<boolean>('showWorkspaceEstimateForInstalledAgents', true);
@@ -933,9 +922,8 @@ function getAgentSnapshots(): AgentSnapshot[] {
     const isInstalled = matchedExtensions.length > 0;
     const configuredAntigravityModels = getConfiguredModels(profile);
     const hasAntigravityModels = hasAntigravityHost && configuredAntigravityModels.length > 0;
-    const hasConfiguredOllamaModel = profile.id === 'ollama' && policy.localLlm.model.trim().length > 0;
     const hasProviderSignal = matchedTerminals.length > 0 || matchedManual.length > 0 || hasUsageFile || hasStatusApi;
-    const shouldShow = showUninstalledAgents || isInstalled || hasProviderSignal || hasAntigravityModels || hasConfiguredOllamaModel;
+    const shouldShow = showUninstalledAgents || isInstalled || hasProviderSignal || hasAntigravityModels;
 
     if (!shouldShow) {
       return [];
@@ -968,7 +956,7 @@ function getAgentSnapshots(): AgentSnapshot[] {
     const remainingTokens = Math.max(0, contextWindow - contextPressureTokens);
     const contextUsedPercent = contextWindow === 0 ? 0 : Math.min(100, Math.round((contextPressureTokens / contextWindow) * 100));
     const percentUsed = contextUsedPercent;
-    const isActive = hasProviderSignal || messageTokens > 0 || hasWorkspaceEstimate || hasConfiguredOllamaModel;
+    const isActive = hasProviderSignal || messageTokens > 0 || hasWorkspaceEstimate;
 
     return [{
       id: profile.id,
@@ -1001,7 +989,7 @@ function getAgentSnapshots(): AgentSnapshot[] {
       messages,
       models,
       diagnostics: getSourceDiagnostics(profile, matchedUsageFiles, matchedExtensions, models, matchedStatusSignals),
-      details: getProfileDetails(details, matchedTerminals, matchedManual, matchedUsageFiles, matchedExtensions, matchedStatusSignals, messages, sessionTokens, isActive, hasProviderSignal || hasConfiguredOllamaModel),
+      details: getProfileDetails(details, matchedTerminals, matchedManual, matchedUsageFiles, matchedExtensions, matchedStatusSignals, messages, sessionTokens, isActive, hasProviderSignal),
       lastUpdated: new Date().toLocaleTimeString()
     }];
   }).sort((a, b) => Number(b.isActive) - Number(a.isActive) || b.usedTokens - a.usedTokens || a.name.localeCompare(b.name));
@@ -1312,26 +1300,8 @@ function dedupeMessages(messages: MessageRecord[]): MessageRecord[] {
 
 function getConfiguredModels(profile: AgentProfile): ConfiguredModel[] {
   const config = vscode.workspace.getConfiguration('agentInspector');
-  const antigravityModels = config.get<ConfiguredModel[]>('antigravityModels', [])
+  return config.get<ConfiguredModel[]>('antigravityModels', [])
     .filter((model) => model.agentId === profile.id && model.name);
-  if (profile.id !== 'ollama') {
-    return antigravityModels;
-  }
-
-  const policy = getPolicy(extensionContext);
-  const ollamaModel = policy.localLlm.model.trim();
-  if (!ollamaModel) {
-    return antigravityModels;
-  }
-
-  return [
-    {
-      agentId: 'ollama',
-      name: ollamaModel,
-      contextWindow: profile.contextWindow
-    },
-    ...antigravityModels.filter((model) => model.name !== ollamaModel)
-  ];
 }
 
 function getModelBreakdown(
@@ -1378,9 +1348,7 @@ function getModelBreakdown(
       messages: 0,
       unknownTokenMessages: 0,
       recentMessages: [],
-      source: profile.id === 'ollama'
-        ? 'Configured local Ollama model; exact token telemetry was not found in accessible local metadata.'
-        : 'Available in Antigravity; exact token telemetry was not found in accessible local metadata.',
+      source: 'Available in Antigravity; exact token telemetry was not found in accessible local metadata.',
       access
     });
   }

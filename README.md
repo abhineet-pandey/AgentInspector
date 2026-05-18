@@ -1,16 +1,26 @@
 # Agent Inspector
 
-Agent Inspector is a VS Code-compatible extension for monitoring estimated token usage, remaining context, and security posture across active AI coding agent sessions.
+Agent Inspector is a VS Code-compatible extension for monitoring AI coding agent context, visible files, estimated token usage, and trust signals from inside your editor.
 
-It is built for VS Code and Open VSX-compatible editors. Current VS Code APIs do not expose private token counters from other AI extensions, so Agent Inspector combines:
+## Demo
+
+![Agent Inspector demo](media/agent-inspector-demo.gif)
+
+## What It Does
+
+Agent Inspector gives you a local dashboard for understanding what an AI coding session can see, how much context it may be using, and where trust or privacy risks may exist.
+
+Because VS Code APIs do not expose private token counters from other AI extensions, Agent Inspector combines local signals:
 
 - agent-like terminal detection,
 - manually started agent sessions,
 - open editor context estimation,
 - configurable context window limits,
-- a dashboard webview inside the editor.
+- optional usage files from tools that write token logs,
+- local agent and model metadata when available,
+- a dashboard webview inside the editor and activity bar.
 
-It also includes the AI Trust Layer feature set from the companion security extension:
+Agent Inspector also includes the AI Trust Layer feature set:
 
 - installed extension permission and data-flow risk scanning,
 - domain allowlist/denylist policy for cloud AI calls,
@@ -23,18 +33,21 @@ It also includes the AI Trust Layer feature set from the companion security exte
 - custom regex security rules with import/export commands,
 - a Trust Layer activity-bar sidebar, status summary, and security dashboard.
 
-The dashboard shows a palette of common agent profiles:
+## Supported Agent Signals
 
-- Claude
+The dashboard includes profiles for coding-agent sessions and agent modes:
+
+- Claude Code
 - Codex
-- Gemini
-- GPT-OSS and local open-weight agents
-- GitHub Copilot
-- Cursor
+- Gemini CLI
+- GitHub Copilot Agent
+- Cursor Agent
 - Aider
-- Antigravity
+- Antigravity agents
+- GPT-OSS-backed local agents
+- OpenClaw/OpenCode-style local agents
 
-Each card explains its signal, estimated tokens consumed, tokens left, and assumed context capacity.
+Each card explains its detection signal, estimated tokens consumed, tokens left, and assumed context capacity.
 
 Each card also shows:
 
@@ -47,11 +60,27 @@ Each card also shows:
 - reset time,
 - privacy and permission status.
 
-The main Agent Inspector dashboard opens by default and has separate clickable tabs for Usage, Privacy Telemetry, and Trust Layer security controls.
+## Getting Started
+
+1. Install Agent Inspector in VS Code or an Open VSX-compatible editor.
+2. Run `Agent Inspector: Show Token Dashboard` from the command palette.
+3. Open files or start an agent terminal session to populate context estimates.
+4. Use `Agent Inspector: Record Message Tokens` when you want to manually add exact message-token counts.
+5. Add `agentInspector.usageFiles` if your agent writes usage data to a local JSON, JSONL, or text log.
+
+The main dashboard also opens from the Agent Inspector activity-bar sidebar. It has separate tabs for Usage, Privacy Telemetry, and Trust Layer security controls.
 
 By default, Agent Inspector only shows agents detected in the current IDE through installed extensions, matching terminals, manual sessions, or usage logs. Detected agents can show an `estimated` usage state when provider-specific telemetry is not available but open editor context exists.
 
 When a real usage log or manually recorded message tokens are available, those exact message tokens are used for total consumed. Open-editor context is then shown separately only when it is being used as an estimate, so the same tokens are not shown twice.
+
+## Limitations
+
+- Token totals are estimates unless they come from a supported usage log or manually recorded message.
+- Agent Inspector does not read private provider telemetry from Claude, Codex, Gemini, Copilot, Cursor, or other AI extensions.
+- Open-editor context estimates are approximate and depend on the files currently visible to VS Code.
+- Project scans, local usage-log discovery, process probing, and Safe Agent edits require a trusted local workspace.
+- Virtual workspaces are not supported because the extension depends on local filesystem, terminal, and process access.
 
 ## Commands
 
@@ -82,19 +111,40 @@ When a real usage log or manually recorded message tokens are available, those e
 
 ## Privacy
 
-Agent Inspector does not send background telemetry to external services and does not read private telemetry from Claude, Codex, Gemini, Copilot, or other provider extensions. It uses VS Code workspace access, open text documents when enabled, terminal names, and any message token numbers you manually enter.
+Agent Inspector does not send background telemetry to external services and does not read private telemetry from Claude, Codex, Gemini, Copilot, Cursor, or other provider extensions. It uses VS Code workspace access, open text documents when enabled, terminal names, local usage files you configure, and any message token numbers you manually enter.
 
 Message history is kept in memory for the current extension session. Disable `agentInspector.trackMessageHistory` if you only want live context estimates.
 
-Set `agentInspector.showUninstalledAgents` to `true` if you want to see all known profiles, including agents not detected in the current IDE.
+Set `agentInspector.showUninstalledAgents` to `true` if you want to see all known agent profiles, including agents not detected in the current IDE.
 
 Set `agentInspector.showWorkspaceEstimateForInstalledAgents` to `false` if you only want exact terminal, manual message, or usage-log sources to contribute tokens.
 
 Set `agentInspector.autoRefreshSeconds` to control timer-based refresh. The default is 5 seconds.
 
+Set `agentInspector.openDashboardOnStartup` to `true` if you want the dashboard to open automatically when the extension activates.
+
 The Trust Layer features store scan summaries, scope locks, rollback snapshots, and outbound-message audit entries in VS Code extension state. They do not add external background telemetry. Cloud requests only happen through the explicit Safe Agent flow and are governed by `aiTrustLayer.*` policy settings.
 
 Local LLM explanations use your configured Ollama server and model. The Usage, Privacy telemetry, and Trust Layer tabs include a local verdict panel when a model is selected. The prompt is built from the latest usage/privacy telemetry or Trust Layer findings, with configured redaction patterns applied before the local request is sent.
+
+## Agent Inspector Settings
+
+- `agentInspector.defaultContextWindow`
+- `agentInspector.charactersPerToken`
+- `agentInspector.agentTerminalKeywords`
+- `agentInspector.includeOpenDocuments`
+- `agentInspector.showUninstalledAgents`
+- `agentInspector.showWorkspaceEstimateForInstalledAgents`
+- `agentInspector.openDashboardOnStartup`
+- `agentInspector.autoRefreshSeconds`
+- `agentInspector.autoDiscoverAntigravityLogs`
+- `agentInspector.autoDiscoverCodexSessions`
+- `agentInspector.autoDiscoverAntigravityStatusApi`
+- `agentInspector.antigravityStatusApiPath`
+- `agentInspector.antigravityModels`
+- `agentInspector.trackMessageHistory`
+- `agentInspector.creditsPerThousandTokens`
+- `agentInspector.usageFiles`
 
 ## Trust Layer Settings
 
@@ -106,6 +156,7 @@ Local LLM explanations use your configured Ollama server and model. The Usage, P
 - `aiTrustLayer.cloudEndpoint`
 - `aiTrustLayer.ollamaEndpoint`
 - `aiTrustLayer.ollamaModel`
+- `aiTrustLayer.ollamaTimeoutSeconds`
 - `aiTrustLayer.maxScanFilesPerExtension`
 - `aiTrustLayer.maxProjectScanFiles`
 - `aiTrustLayer.projectScanExclusions`
@@ -129,7 +180,7 @@ If your editor or agent writes token usage to a local file, add it to `agentInsp
 
 Supported agent ids are `claude`, `codex`, `gemini`, `gpt-oss`, `copilot`, `cursor`, `aider`, and `antigravity`.
 
-Local agent detection also includes Ollama and OpenClaw/OpenCode-style local coding tools when matching terminals, extensions, or the configured Ollama model are available.
+Local agent detection also includes OpenClaw/OpenCode-style local coding agents when matching terminals or extensions are available.
 
 Supported formats:
 
@@ -144,6 +195,8 @@ The dashboard separately reports whether a matching extension is installed in th
 
 ## Antigravity Models
 
+Google describes Antigravity as an agentic development platform and agent-first IDE, not as a single agent. Agent Inspector therefore treats Antigravity as a host surface and shows the agents or model rows detected inside that surface.
+
 Antigravity can expose multiple model choices under the same IDE surface. Agent Inspector therefore shows model-level rows under detected providers.
 
 Exact token rows appear when logs include a model name, for example `model=gpt-5.4-mini inputTokens=... outputTokens=... totalTokens=...`.
@@ -156,6 +209,12 @@ Per-query/message rows show model name, input tokens, output tokens, total token
 
 ## Development
 
+Requirements:
+
+- Node.js
+- npm
+- VS Code 1.92.0 or newer
+
 ```bash
 npm install
 npm run compile
@@ -166,15 +225,21 @@ Press `F5` in VS Code to launch an Extension Development Host.
 ## Packaging
 
 ```bash
-npm run verify:publishers
+npm run prepublish:check
 npm run package
 npm run package:ovsx
 ```
 
-Before public release, set `VSCE_PAT` and `OVSX_PAT`, then run `npm run prepublish:check` to verify that the `agent-inspector` publisher exists in VS Code Marketplace and Open VSX and that your tokens can publish to it.
+Before public release, set `VSCE_PAT` and `OVSX_PAT`, then run `npm run prepublish:check` to verify that the `AbhineetPandey003` VS Code Marketplace publisher and the `abhineet-pandey` Open VSX namespace exist, that your tokens can publish to them, and that the extension still compiles and packages.
+
+The default `npm run package` command builds the VS Code Marketplace VSIX with publisher `AbhineetPandey003`. The `npm run package:ovsx` command builds a separate Open VSX VSIX with publisher namespace `abhineet-pandey`.
 
 To publish to Open VSX, set an Open VSX token and run:
 
 ```bash
 npm run publish:ovsx
 ```
+
+## License
+
+MIT

@@ -640,7 +640,7 @@
   "scripts": {
     "vscode:prepublish": "npm run compile",
     "compile": "tsc -p ./",
-    "test": "npm run compile && node --test dist/test/",
+    "test": "npm run compile && node --test \"dist/test/**/*.test.js\"",
     "lint": "eslint src",
     "watch": "tsc -watch -p ./",
     "verify:publishers": "node scripts/verify-publishers.js",

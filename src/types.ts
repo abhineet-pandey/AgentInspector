@@ -14,6 +14,7 @@ export interface TrustPolicy {
   privacyMode: boolean;
   defaultModelProvider: ModelProvider;
   cloudEndpoint: string;
+  cloudModel: string;
   localLlm: LocalLlmConfig;
   maxScanFilesPerExtension: number;
   maxProjectScanFiles: number;

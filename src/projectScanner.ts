@@ -1,8 +1,12 @@
 import * as fs from "fs/promises";
 import * as path from "path";
 import { CustomSecurityRule, ProjectAnalysis, ProjectFinding } from "./types";
+import { compileUserRegex } from "./userRegex";
 
 const DOMAIN_REGEX = /https?:\/\/([a-zA-Z0-9.-]+)(?:\/[\w\-./?%&=]*)?/g;
+
+/** Files larger than this are not read, to bound memory and scan time. */
+const MAX_SCAN_FILE_BYTES = 2 * 1024 * 1024;
 
 const FINDING_PATTERNS: Array<{ regex: RegExp; severity: "high" | "medium" | "low"; category: string; detail: string }> = [
   { regex: /process\.env/g, severity: "medium", category: "Env Access", detail: "Reads environment variables" },
@@ -11,13 +15,43 @@ const FINDING_PATTERNS: Array<{ regex: RegExp; severity: "high" | "medium" | "lo
   { regex: /readFileSync|readFile\(/g, severity: "low", category: "File Read", detail: "Reads project files" },
   { regex: /writeFileSync|writeFile\(|appendFile\(/g, severity: "medium", category: "File Write", detail: "Writes project files" },
   { regex: /vscode\.env\.clipboard|clipboard/g, severity: "medium", category: "Clipboard", detail: "Accesses clipboard data" },
-  { regex: /\.git|git\s+(status|diff|log|show)/g, severity: "low", category: "Git", detail: "Reads git metadata" },
+  { regex: /\.git\/|\bgit\s+(status|diff|log|show)\b/g, severity: "low", category: "Git", detail: "Reads git metadata" },
   { regex: /\/etc\/|\/var\/|\/proc\/|\.ssh\//g, severity: "high", category: "System Path", detail: "References sensitive system paths" },
   { regex: /sudo\s+|chmod\s+|chown\s+/g, severity: "high", category: "Privilege", detail: "Uses privileged command patterns" },
-  { regex: /api[_-]?key\s*[:=]|token\s*[:=]|secret\s*[:=]/gi, severity: "high", category: "Secrets", detail: "Contains secret-like assignments" }
+  {
+    // Requires an actual quoted literal of 8+ chars, so type declarations (`token: string`)
+    // and lookups (`apiKey = config.get(...)`) are not flagged. The optional quote after the
+    // name also covers JSON/YAML keys such as "token": "...".
+    regex: /\b(?:api[_-]?key|secret|token|password|passwd)\b["']?\s*[:=]\s*["'][^"'\s]{8,}["']/gi,
+    severity: "high",
+    category: "Secrets",
+    detail: "Contains secret-like assignments"
+  }
 ];
 
-const SENSITIVE_FILE_NAMES = [".env", ".npmrc", "id_rsa", "id_ed25519", "credentials", "secrets", "token"];
+const SENSITIVE_EXACT_NAMES = new Set([
+  ".env",
+  ".npmrc",
+  ".pypirc",
+  ".netrc",
+  ".git-credentials",
+  "id_rsa",
+  "id_dsa",
+  "id_ecdsa",
+  "id_ed25519",
+  "credentials",
+  "credentials.json",
+  "secrets.json",
+  "secrets.yaml",
+  "secrets.yml",
+  "token.json",
+  "service-account.json"
+]);
+const DOTENV_TEMPLATE_NAMES = new Set([".env.example", ".env.sample", ".env.template"]);
+const SENSITIVE_EXTENSIONS = new Set([".pem", ".key", ".p12", ".pfx", ".keystore", ".jks"]);
+
+const TEXT_EXTENSION_REGEX =
+  /\.(ts|tsx|js|jsx|mjs|cjs|vue|svelte|py|rb|go|java|kt|kts|scala|cs|php|rs|swift|c|h|cpp|hpp|m|sh|bash|zsh|ps1|bat|cmd|json|jsonc|yaml|yml|toml|ini|cfg|conf|env|properties|xml|gradle|tf|tfvars|sql|md|txt)$/i;
 
 export async function scanProjectTarget(
   targetPath: string,
@@ -27,17 +61,25 @@ export async function scanProjectTarget(
 ): Promise<ProjectAnalysis> {
   const files: string[] = [];
   const excluded = exclusions.map(normalizeFsPath);
-  const normalizedTarget = normalizeFsPath(targetPath);
-  const targetStat = await fs.stat(targetPath);
+  let targetStat: Awaited<ReturnType<typeof fs.stat>>;
+  try {
+    targetStat = await fs.stat(targetPath);
+  } catch (error) {
+    throw new Error(`Cannot read scan target ${targetPath}: ${error instanceof Error ? error.message : String(error)}`);
+  }
 
   if (targetStat.isFile()) {
-    const isExcluded = excluded.some((ex) => normalizedTarget === ex || normalizedTarget.startsWith(`${ex}/`));
-    if (!isExcluded) {
+    if (!isExcluded(targetPath, excluded)) {
       files.push(targetPath);
     }
   } else {
     await walk(targetPath, files, maxFiles, excluded);
   }
+
+  const projectRules = customRules
+    .filter((r) => r.target === "project" || r.target === "both")
+    .map((rule) => ({ rule, regex: compileUserRegex(rule.pattern) }))
+    .filter((entry): entry is { rule: CustomSecurityRule; regex: RegExp } => entry.regex !== undefined);
 
   const findings: ProjectFinding[] = [];
   const domains = new Set<string>();
@@ -46,7 +88,7 @@ export async function scanProjectTarget(
 
   for (const filePath of files) {
     const basename = path.basename(filePath).toLowerCase();
-    if (SENSITIVE_FILE_NAMES.some((name) => basename.includes(name))) {
+    if (isSensitiveFileName(basename)) {
       findings.push({
         severity: "high",
         category: "Sensitive File",
@@ -63,11 +105,16 @@ export async function scanProjectTarget(
 
     let text = "";
     try {
+      const stat = await fs.stat(filePath);
+      if (stat.size > MAX_SCAN_FILE_BYTES) {
+        continue;
+      }
       text = await fs.readFile(filePath, "utf8");
     } catch {
       continue;
     }
 
+    DOMAIN_REGEX.lastIndex = 0;
     let domainMatch: RegExpExecArray | null;
     while ((domainMatch = DOMAIN_REGEX.exec(text)) !== null) {
       domains.add(domainMatch[1].toLowerCase());
@@ -75,6 +122,7 @@ export async function scanProjectTarget(
     DOMAIN_REGEX.lastIndex = 0;
 
     for (const pattern of FINDING_PATTERNS) {
+      pattern.regex.lastIndex = 0;
       if (pattern.regex.test(text)) {
         const context = extractMatchContext(text, pattern.regex);
         findings.push({
@@ -90,13 +138,8 @@ export async function scanProjectTarget(
       pattern.regex.lastIndex = 0;
     }
 
-    for (const rule of customRules.filter((r) => r.target === "project" || r.target === "both")) {
-      let regex: RegExp;
-      try {
-        regex = new RegExp(rule.pattern, "g");
-      } catch {
-        continue;
-      }
+    for (const { rule, regex } of projectRules) {
+      regex.lastIndex = 0;
       if (regex.test(text)) {
         const context = extractMatchContext(text, regex);
         findings.push({
@@ -108,6 +151,7 @@ export async function scanProjectTarget(
           snippet: context.snippet
         });
       }
+      regex.lastIndex = 0;
     }
   }
 
@@ -143,13 +187,22 @@ export async function scanProjectFolder(
   return scanProjectTarget(rootPath, maxFiles, exclusions, customRules);
 }
 
+/** Dependency, build-output, cache and VCS folders: large, generated, and not the project's own code. */
+const SKIPPED_DIRECTORIES = new Set([
+  "node_modules", "bower_components", "jspm_packages",
+  ".git", ".hg", ".svn",
+  ".next", ".nuxt", ".svelte-kit", ".angular", ".turbo", ".parcel-cache", ".cache",
+  "dist", "build", "out", "coverage", ".nyc_output",
+  ".venv", "venv", "__pycache__", ".tox", ".mypy_cache", ".pytest_cache", ".ruff_cache",
+  ".gradle", ".idea", ".terraform", "target"
+]);
+
 async function walk(dir: string, out: string[], max: number, exclusions: string[]): Promise<void> {
   if (out.length >= max) {
     return;
   }
 
-  const norm = normalizeFsPath(dir);
-  if (exclusions.some((ex) => norm === ex || norm.startsWith(`${ex}/`))) {
+  if (isExcluded(dir, exclusions)) {
     return;
   }
 
@@ -171,14 +224,37 @@ async function walk(dir: string, out: string[], max: number, exclusions: string[
 
     const full = path.join(dir, entry.name);
     if (entry.isDirectory()) {
-      if (["node_modules", ".git", ".next", "dist", "build"].includes(entry.name)) {
+      if (SKIPPED_DIRECTORIES.has(entry.name)) {
         continue;
       }
       await walk(full, out, max, exclusions);
     } else if (entry.isFile()) {
-      out.push(full);
+      // Only files that will be read count toward the cap.
+      if (isTextCandidate(full) && !isExcluded(full, exclusions)) {
+        out.push(full);
+      }
     }
   }
+}
+
+/** True when `fsPath` is one of the (already normalized) exclusions or lies under one. */
+function isExcluded(fsPath: string, normalizedExclusions: string[]): boolean {
+  if (normalizedExclusions.length === 0) {
+    return false;
+  }
+  const norm = normalizeFsPath(fsPath);
+  return normalizedExclusions.some((ex) => norm === ex || norm.startsWith(`${ex}/`));
+}
+
+function isSensitiveFileName(basename: string): boolean {
+  const name = basename.toLowerCase();
+  if (SENSITIVE_EXACT_NAMES.has(name)) {
+    return true;
+  }
+  if (name.startsWith(".env.") && !DOTENV_TEMPLATE_NAMES.has(name)) {
+    return true;
+  }
+  return SENSITIVE_EXTENSIONS.has(path.extname(name));
 }
 
 function mapPatternToPermission(
@@ -220,7 +296,9 @@ function mapPatternToPermission(
 }
 
 function normalizeFsPath(input: string): string {
-  return path.resolve(input).replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+  const normalized = path.resolve(input).replace(/\\/g, "/").replace(/\/+$/, "");
+  // Windows and (by default) macOS file systems are case-insensitive; Linux is not.
+  return process.platform === "win32" || process.platform === "darwin" ? normalized.toLowerCase() : normalized;
 }
 
 function severityRank(level: "high" | "medium" | "low"): number {
@@ -230,7 +308,11 @@ function severityRank(level: "high" | "medium" | "low"): number {
 }
 
 function isTextCandidate(filePath: string): boolean {
-  return /\.(ts|js|mjs|cjs|json|yaml|yml|py|java|go|rb|sh|bash|zsh|ps1|toml|ini|cfg|env|md|txt)$/i.test(filePath);
+  const base = path.basename(filePath).toLowerCase();
+  if (base === ".env" || base.startsWith(".env.")) {
+    return true;
+  }
+  return TEXT_EXTENSION_REGEX.test(base);
 }
 
 function extractMatchContext(text: string, regex: RegExp): { lineNumber?: number; snippet?: string } {

@@ -1,6 +1,9 @@
+import * as crypto from "crypto";
+import * as os from "os";
 import * as vscode from "vscode";
 import {
   appendMessageAuditEntry,
+  clearLlmInsight,
   getLlmInsight,
   getOutboundEvents,
   getMessageAuditEntries,
@@ -12,11 +15,14 @@ import {
   setProjectExclusions
 } from "./audit";
 import { configureLocalLlm, generateLlmInsight } from "./llmAnalyzer";
-import { getPolicy, setScopeLocks } from "./policy";
+import { getPolicy, getScopeLocks, setScopeLocks } from "./policy";
 import { scanProjectTarget } from "./projectScanner";
 import { analyzeInstalledExtensions, buildExtensionMessageAuditEntries } from "./scanner";
 import { rollbackLastEdit, runSafeAgent } from "./safeAgent";
-import { CustomSecurityRule, ExtensionRisk, LlmInsight, MessageAuditEntry, ProjectAnalysis } from "./types";
+import { CustomSecurityRule, ExtensionRisk, LlmInsight, ProjectAnalysis } from "./types";
+import { validateUserRegex } from "./userRegex";
+import { requireTrustedWorkspace } from "./workspaceTrust";
+import { SIDEBAR_CSS } from "./dashboardTheme";
 
 let lastRisks: ExtensionRisk[] = [];
 let lastProjectAnalysis: ProjectAnalysis | undefined;
@@ -40,7 +46,16 @@ export function activateTrustLayer(context: vscode.ExtensionContext): void {
     updateStatusBar(context, statusBar);
   };
 
+  let projectScanRunning = false;
+
   const runProjectScan = async (mode: "file" | "folder"): Promise<void> => {
+    if (projectScanRunning) {
+      vscode.window.showInformationMessage("A project scan is already running. Wait for it to finish.");
+      return;
+    }
+    if (!requireTrustedWorkspace(mode === "file" ? "File scan" : "Project folder scan")) {
+      return;
+    }
     const picks = await vscode.window.showOpenDialog({
       canSelectFiles: mode === "file",
       canSelectFolders: mode === "folder",
@@ -52,34 +67,56 @@ export function activateTrustLayer(context: vscode.ExtensionContext): void {
       return;
     }
 
+    // Re-check after the dialog: another scan may have started while it was open.
+    if (projectScanRunning) {
+      vscode.window.showInformationMessage("A project scan is already running. Wait for it to finish.");
+      return;
+    }
+
     const targetPath = picks[0].fsPath;
     const policy = getPolicy(context);
     const storedExclusions = getProjectExclusions(context);
     const exclusions = uniq([...policy.projectScanExclusions, ...storedExclusions]);
 
-    const analysis = await scanProjectTarget(
-      targetPath,
-      policy.maxProjectScanFiles,
-      exclusions,
-      policy.customSecurityRules
-    );
-    lastProjectAnalysis = analysis;
-    saveProjectAnalysis(context, analysis);
-    appendMessageAuditEntry(context, {
-      timestamp: new Date().toISOString(),
-      sourceType: "api",
-      sourceId: "project-scanner",
-      destination: targetPath,
-      status: "observed",
-      summary: `${mode === "file" ? "File" : "Folder"} scan executed`,
-      detail: `Findings: ${analysis.findings.length}, risk: ${analysis.riskScore}`
-    });
+    projectScanRunning = true;
+    try {
+      const analysis = await vscode.window.withProgress(
+        {
+          location: vscode.ProgressLocation.Notification,
+          title: `Agent Inspector: scanning ${mode === "file" ? "file" : "project folder"}`,
+          cancellable: false
+        },
+        () => scanProjectTarget(targetPath, policy.maxProjectScanFiles, exclusions, policy.customSecurityRules)
+      );
+      lastProjectAnalysis = analysis;
+      saveProjectAnalysis(context, analysis);
+      // The saved LLM explanation describes the previous results, so drop it.
+      lastLlmInsight = undefined;
+      await clearLlmInsight(context);
+      appendMessageAuditEntry(context, {
+        timestamp: new Date().toISOString(),
+        sourceType: "api",
+        sourceId: "project-scanner",
+        destination: targetPath,
+        status: "observed",
+        summary: `${mode === "file" ? "File" : "Folder"} scan executed`,
+        detail: `Findings: ${analysis.findings.length}, risk: ${analysis.riskScore}`
+      });
 
-    vscode.window.showInformationMessage(
-      `${mode === "file" ? "File" : "Project"} scan complete: ${analysis.scannedFiles} files, risk ${analysis.riskScore}.`
-    );
-    refreshUi();
+      vscode.window.showInformationMessage(
+        `${mode === "file" ? "File" : "Project"} scan complete: ${analysis.scannedFiles} files, risk ${analysis.riskScore}.`
+      );
+    } catch (error) {
+      vscode.window.showErrorMessage(
+        `${mode === "file" ? "File" : "Project folder"} scan failed for ${targetPath}: ${(error as Error).message}`
+      );
+    } finally {
+      projectScanRunning = false;
+      refreshUi();
+    }
   };
+
+  context.subscriptions.push(vscode.workspace.onDidGrantWorkspaceTrust(() => refreshUi()));
 
   context.subscriptions.push(
     vscode.commands.registerCommand("aiTrustLayer.openDashboard", async () => {
@@ -139,7 +176,7 @@ export function activateTrustLayer(context: vscode.ExtensionContext): void {
   context.subscriptions.push(
     vscode.commands.registerCommand("aiTrustLayer.configureProjectExclusions", async () => {
       const action = await vscode.window.showQuickPick(
-        ["Set Excluded Paths", "Clear Excluded Paths", "View Excluded Paths"],
+        ["Add Excluded Paths", "Clear Excluded Paths", "View Excluded Paths"],
         { placeHolder: "Project scan exclusions" }
       );
 
@@ -148,7 +185,7 @@ export function activateTrustLayer(context: vscode.ExtensionContext): void {
       }
 
       if (action === "Clear Excluded Paths") {
-        setProjectExclusions(context, []);
+        await setProjectExclusions(context, []);
         vscode.window.showInformationMessage("Project scan exclusions cleared.");
         refreshUi();
         return;
@@ -172,9 +209,12 @@ export function activateTrustLayer(context: vscode.ExtensionContext): void {
         return;
       }
 
-      const paths = picks.map((p) => p.fsPath);
-      setProjectExclusions(context, paths);
-      vscode.window.showInformationMessage(`Project exclusions updated (${paths.length} paths).`);
+      const existing = getProjectExclusions(context);
+      const paths = uniq([...existing, ...picks.map((p) => p.fsPath)]);
+      await setProjectExclusions(context, paths);
+      vscode.window.showInformationMessage(
+        `Project exclusions updated (${paths.length - existing.length} added, ${paths.length} total).`
+      );
       refreshUi();
     })
   );
@@ -245,7 +285,8 @@ export function activateTrustLayer(context: vscode.ExtensionContext): void {
       if (!name) return;
       const pattern = await vscode.window.showInputBox({
         title: "Regex pattern",
-        placeHolder: "password\\s*[:=]\\s*['\\\"].+['\\\"]"
+        placeHolder: "password\\s*[:=]\\s*['\\\"].+['\\\"]",
+        validateInput: (value) => validateUserRegex(value)
       });
       if (!pattern) return;
       const severity = await vscode.window.showQuickPick(["high", "medium", "low"], { title: "Severity" });
@@ -293,6 +334,9 @@ export function activateTrustLayer(context: vscode.ExtensionContext): void {
 
   context.subscriptions.push(
     vscode.commands.registerCommand("aiTrustLayer.runSafeAgent", async () => {
+      if (!requireTrustedWorkspace("Safe Agent mode")) {
+        return;
+      }
       try {
         const result = await runSafeAgent(context);
         if (!result) {
@@ -321,6 +365,29 @@ export function activateTrustLayer(context: vscode.ExtensionContext): void {
 
   context.subscriptions.push(
     vscode.commands.registerCommand("aiTrustLayer.configureScope", async () => {
+      const action = await vscode.window.showQuickPick(
+        ["Set Scope Locks", "Clear scope locks (allow all workspace paths)", "View current scope locks"],
+        { placeHolder: "Safe Agent scope locks (this workspace)" }
+      );
+
+      if (!action) {
+        return;
+      }
+
+      if (action === "Clear scope locks (allow all workspace paths)") {
+        await setScopeLocks(context, []);
+        vscode.window.showInformationMessage("Scope locks cleared. All workspace paths are allowed.");
+        refreshUi();
+        return;
+      }
+
+      if (action === "View current scope locks") {
+        const locks = getScopeLocks(context);
+        const text = locks.length > 0 ? locks.join("\n") : "No scope locks set. All workspace paths are allowed.";
+        vscode.window.showInformationMessage(text, { modal: true });
+        return;
+      }
+
       const picks = await vscode.window.showOpenDialog({
         canSelectFiles: true,
         canSelectFolders: true,
@@ -328,7 +395,7 @@ export function activateTrustLayer(context: vscode.ExtensionContext): void {
         openLabel: "Set Allowed Scope"
       });
 
-      if (!picks) {
+      if (!picks || picks.length === 0) {
         return;
       }
 
@@ -401,6 +468,9 @@ async function runLocalLlmInsight(context: vscode.ExtensionContext, refreshUi: (
   if (localLlmAnalyzing) {
     return;
   }
+  if (!requireTrustedWorkspace("Local LLM analysis")) {
+    return;
+  }
   localLlmAnalyzing = true;
   refreshUi();
 
@@ -434,6 +504,7 @@ async function runLocalLlmInsight(context: vscode.ExtensionContext, refreshUi: (
 class TrustSidebarProvider implements vscode.WebviewViewProvider {
   public static readonly viewType = "aiTrustLayer.sidebar";
   private view?: vscode.WebviewView;
+  private viewDisposables: vscode.Disposable[] = [];
 
   public constructor(
     private readonly context: vscode.ExtensionContext,
@@ -442,13 +513,26 @@ class TrustSidebarProvider implements vscode.WebviewViewProvider {
   ) {}
 
   public resolveWebviewView(view: vscode.WebviewView): void {
+    this.disposeViewListeners();
     this.view = view;
+    // Changing options reloads the current document; give it one that already carries a CSP so
+    // VS Code never loads an empty page without one (refresh() below sets the real content).
+    view.webview.html = `<!doctype html><html><head><meta http-equiv="Content-Security-Policy" content="default-src 'none';"></head><body></body></html>`;
     view.webview.options = { enableScripts: true };
     setTimeout(() => {
       void vscode.commands.executeCommand("agentInspector.showDashboard");
     }, 0);
 
-    view.webview.onDidReceiveMessage(async (msg: { command?: string }) => {
+    this.viewDisposables.push(
+      view.onDidDispose(() => {
+        if (this.view === view) {
+          this.view = undefined;
+          this.disposeViewListeners();
+        }
+      })
+    );
+
+    this.viewDisposables.push(view.webview.onDidReceiveMessage(async (msg: { command?: string }) => {
       switch (msg.command) {
         case "scan":
           await vscode.commands.executeCommand("aiTrustLayer.analyzeExtensions");
@@ -483,7 +567,7 @@ class TrustSidebarProvider implements vscode.WebviewViewProvider {
         case "settings":
           await vscode.commands.executeCommand(
             "workbench.action.openSettings",
-            "@ext:agent-inspector.agent-inspector aiTrustLayer"
+            `@ext:${this.context.extension.id} aiTrustLayer`
           );
           break;
         case "outboundLog":
@@ -496,13 +580,14 @@ class TrustSidebarProvider implements vscode.WebviewViewProvider {
           break;
       }
       this.refresh();
-    });
+    }));
 
     this.refresh();
   }
 
   public refresh(): void {
-    if (!this.view) {
+    const view = this.view;
+    if (!view) {
       return;
     }
 
@@ -512,8 +597,28 @@ class TrustSidebarProvider implements vscode.WebviewViewProvider {
     const project = this.getProject();
     const insight = lastLlmInsight || getLlmInsight(this.context);
     const exclusions = getProjectExclusions(this.context);
-    const logoUri = this.view.webview.asWebviewUri(vscode.Uri.joinPath(this.context.extensionUri, "media", "icon.png")).toString();
-    this.view.webview.html = renderSidebar(policy, events, risks, project, exclusions, insight, logoUri, this.view.webview.cspSource);
+    try {
+      const logoUri = view.webview.asWebviewUri(vscode.Uri.joinPath(this.context.extensionUri, "media", "icon.png")).toString();
+      view.webview.html = renderSidebar(policy, events, risks, project, exclusions, insight, logoUri, view.webview.cspSource);
+    } catch (error) {
+      const message = (error as Error).message || String(error);
+      if (!/disposed/i.test(message)) {
+        throw error;
+      }
+      // The view was disposed before onDidDispose reached us ("Webview is disposed").
+      if (this.view === view) {
+        this.view = undefined;
+        this.disposeViewListeners();
+      }
+    }
+  }
+
+  private disposeViewListeners(): void {
+    const disposables = this.viewDisposables;
+    this.viewDisposables = [];
+    for (const disposable of disposables) {
+      disposable.dispose();
+    }
   }
 }
 
@@ -567,67 +672,7 @@ function renderSidebar(
 <meta charset="UTF-8" />
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src ${cspSource} data:; style-src 'unsafe-inline'; script-src 'nonce-${nonce}';" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
-<style>
-:root {
-  --bg: #f6f8fb;
-  --card: #ffffff;
-  --ink: #1b263b;
-  --muted: #5b6780;
-  --accent: #0f766e;
-  --line: #dde3ee;
-  --danger: #b42318;
-}
-body {
-  margin: 0;
-  padding: 12px;
-  font-family: "IBM Plex Sans", "Segoe UI", sans-serif;
-  background:
-    radial-gradient(circle at 12% 0%, #d8f3ee 0%, transparent 38%),
-    linear-gradient(180deg, #f7fbfd 0%, var(--bg) 58%);
-  color: var(--ink);
-}
-.card { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 10px; margin-bottom: 10px; }
-h1 { font-size: 14px; margin: 0 0 8px; }
-h2 { font-size: 12px; margin: 0 0 6px; color: var(--muted); }
-.sidebarHero {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  border-color: color-mix(in srgb, var(--accent), var(--line) 38%);
-  background:
-    linear-gradient(135deg, rgba(15, 118, 110, 0.12), rgba(122, 168, 255, 0.08)),
-    var(--card);
-  box-shadow: 0 10px 24px rgba(15, 118, 110, 0.08);
-}
-.sidebarLogo {
-  width: 42px;
-  height: 42px;
-  flex: 0 0 auto;
-  display: grid;
-  place-items: center;
-  border: 1px solid color-mix(in srgb, var(--accent), var(--line) 42%);
-  border-radius: 8px;
-  background: rgba(255, 255, 255, 0.72);
-}
-.sidebarLogo img { width: 30px; height: 30px; display: block; }
-.sidebarTitle { min-width: 0; }
-.sidebarKicker {
-  color: var(--accent);
-  font-size: 10px;
-  font-weight: 700;
-  text-transform: uppercase;
-}
-.stat { font-size: 12px; margin: 4px 0; }
-button { border: 1px solid var(--line); background: #ffffff; color: var(--ink); border-radius: 8px; padding: 6px 8px; margin: 4px 4px 0 0; cursor: pointer; font-size: 12px; }
-button.primary { background: var(--accent); border-color: var(--accent); color: white; }
-.actionStrip { display: flex; flex-wrap: nowrap; gap: 4px; overflow-x: auto; overflow-y: hidden; padding-bottom: 4px; scrollbar-gutter: stable; }
-.actionStrip button { flex: 0 0 auto; white-space: nowrap; }
-table { width: 100%; border-collapse: collapse; font-size: 11px; }
-th, td { border-bottom: 1px solid var(--line); text-align: left; padding: 5px; vertical-align: top; }
-.warn { color: var(--danger); }
-.small { font-size: 11px; color: var(--muted); }
-summary { cursor: pointer; font-size: 12px; color: var(--muted); font-weight: 600; }
-.sectionBody { margin-top: 8px; }
+<style>${SIDEBAR_CSS}
 </style>
 </head>
 <body>
@@ -699,231 +744,6 @@ summary { cursor: pointer; font-size: 12px; color: var(--muted); font-weight: 60
 </html>`;
 }
 
-function renderFullDashboard(
-  policy: ReturnType<typeof getPolicy>,
-  events: ReturnType<typeof getOutboundEvents>,
-  risks: ExtensionRisk[],
-  project: ProjectAnalysis | undefined,
-  exclusions: string[],
-  messageAudit: MessageAuditEntry[],
-  insight: LlmInsight | undefined
-): string {
-  const nonce = createNonce();
-  const highRiskCount = risks.filter((r) => r.riskScore >= 50).length;
-  const blockedCount = events.filter((e) => e.blocked).length;
-  const agentProfile = buildAgentProfile(policy);
-  const insightBlock = insight
-    ? `<div class="sub">Generated locally with ${escapeHtml(insight.model)} at ${escapeHtml(
-        new Date(insight.timestamp).toLocaleString()
-      )}</div><div class="llm-summary">${renderMarkdownish(insight.summary)}</div>`
-    : renderLocalLlmSetup(policy.localLlm.endpoint, policy.localLlm.model, "dashboard", localLlmAnalyzing);
-
-  const riskRows = risks
-    .map(
-      (r) => `<tr>
-<td>${escapeHtml(r.displayName)}<div class="sub">${escapeHtml(r.id)} v${escapeHtml(r.version)}</div></td>
-<td>${r.riskScore}</td>
-<td>${escapeHtml(r.systemPermissions.join(", ") || "-")}</td>
-<td>${escapeHtml(r.fileAccessSignals.slice(0, 8).join(", ") || "-")}</td>
-<td>${escapeHtml(r.messageSignals.join(", ") || "-")}</td>
-<td>${escapeHtml(r.customRuleHits.join(", ") || "-")}</td>
-<td>${escapeHtml(r.domains.slice(0, 8).join(", ") || "-")}</td>
-</tr>`
-    )
-    .join("\n");
-
-  const eventRows = events
-    .map(
-      (e) => `<tr>
-<td>${escapeHtml(new Date(e.timestamp).toLocaleString())}</td>
-<td>${escapeHtml(e.provider)}</td>
-<td>${escapeHtml(e.endpoint)}</td>
-<td>${e.blocked ? "Blocked" : "Allowed"}</td>
-<td>${escapeHtml(e.reason || "-")}</td>
-</tr>`
-    )
-    .join("\n");
-
-  const findingsForView = (project?.findings || []).slice(0, 80);
-  const projectFindingsRows = findingsForView
-    .map(
-      (f, i) => `<tr><td>${escapeHtml(f.severity)}</td><td>${escapeHtml(f.category)}</td><td>${escapeHtml(
-        f.filePath
-      )}</td><td>${escapeHtml(f.detail)}</td><td><button data-threat-index="${i}">View</button></td></tr>`
-    )
-    .join("\n");
-  const findingsJson = escapeScriptJson(findingsForView);
-  const messageRows = messageAudit
-    .map(
-      (m) => `<tr><td>${escapeHtml(new Date(m.timestamp).toLocaleString())}</td><td>${escapeHtml(
-        m.sourceType
-      )}</td><td>${escapeHtml(m.sourceId)}</td><td>${escapeHtml(m.destination)}</td><td>${escapeHtml(
-        m.status
-      )}</td><td>${escapeHtml(m.summary)}</td><td>${escapeHtml(m.detail || "-")}</td></tr>`
-    )
-    .join("\\n");
-
-  return `<!doctype html>
-<html lang="en">
-<head>
-<meta charset="UTF-8" />
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-${nonce}';" />
-<meta name="viewport" content="width=device-width,initial-scale=1" />
-<style>
-:root { --bg:#f6f8fb; --card:#ffffff; --ink:#1b263b; --muted:#5b6780; --accent:#0f766e; --line:#dde3ee; --danger:#b42318; }
-body { margin:0; font-family:"IBM Plex Sans","Segoe UI",sans-serif; background:radial-gradient(circle at 10% 0%, #e5f4f1 0%, var(--bg) 45%); color:var(--ink); }
-.wrap { max-width:1200px; margin:22px auto; padding:0 18px 30px; }
-h1 { font-size:28px; margin:0 0 12px; }
-.grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(220px,1fr)); gap:10px; margin-bottom:16px; }
-.card { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:12px; }
-.label { color:var(--muted); font-size:12px; }
-.value { font-size:15px; margin-top:4px; }
-.warn { color:var(--danger); }
-h2 { font-size:18px; margin:14px 0 8px; }
-table { width:100%; border-collapse:collapse; font-size:12px; background:var(--card); border:1px solid var(--line); border-radius:10px; overflow:hidden; }
-th, td { text-align:left; border-bottom:1px solid var(--line); padding:8px; vertical-align:top; }
-.sub { color:var(--muted); font-size:11px; margin-top:2px; }
-.chip { display:inline-block; border:1px solid var(--line); border-radius:999px; padding:3px 8px; margin:3px 4px 0 0; font-size:11px; }
-.actions { display: flex; flex-wrap: nowrap; gap: 8px; margin: 6px 0 14px; overflow-x: auto; overflow-y: hidden; padding-bottom: 4px; scrollbar-gutter: stable; }
-button { flex: 0 0 auto; border:1px solid var(--line); background:#fff; color:var(--ink); border-radius:8px; padding:7px 10px; margin-right:0; cursor:pointer; white-space: nowrap; }
-button.primary { background: var(--accent); border-color: var(--accent); color:#fff; }
-.overlay { position: fixed; inset: 0; background: rgba(9, 18, 33, 0.55); display: none; align-items: center; justify-content: center; z-index: 1000; }
-.overlay.open { display: flex; }
-.modal { width: min(860px, 92vw); max-height: 85vh; overflow: auto; background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 14px; }
-.modal h3 { margin: 0 0 8px; font-size: 18px; }
-.modal pre { background: #0f172a; color: #dbeafe; padding: 12px; border-radius: 8px; overflow: auto; font-size: 12px; white-space: pre-wrap; }
-.row { margin: 4px 0; font-size: 12px; }
-.sectionSummary { cursor: pointer; font-size: 16px; font-weight: 600; color: var(--ink); }
-.sectionBody { margin-top: 10px; }
-</style>
-</head>
-<body>
-<div class="wrap">
-  <h1>Agent Inspector Security Analysis</h1>
-  <div class="actions">
-    <button class="primary" data-full-command="scanFolder">Scan Folder</button>
-    <button class="primary" data-full-command="scanFile">Scan File</button>
-    <button data-full-command="configureExclusions">Exclude File/Folder</button>
-    <button data-full-command="configureLocalLlm">LLM Settings</button>
-    <button class="primary" data-full-command="explainWithLocalLlm">Explain Results</button>
-    <button data-full-command="manageRules">Manage Rules</button>
-    <button data-full-command="scanExtensions">Rescan Extensions</button>
-    <button data-full-command="openOutboundLog">Outbound Data Log</button>
-    <button data-full-command="openCurrentRules">Current Rules</button>
-  </div>
-  <div class="grid">
-    <div class="card"><div class="label">Privacy Mode</div><div class="value">${policy.privacyMode ? "Enabled" : "Disabled"}</div></div>
-    <div class="card"><div class="label">Scope Locks</div><div class="value">${policy.scopeLocks.length > 0 ? String(policy.scopeLocks.length) : "All workspace paths"}</div></div>
-    <div class="card"><div class="label">High-Risk Extensions</div><div class="value ${highRiskCount > 0 ? "warn" : ""}">${highRiskCount}</div></div>
-    <div class="card"><div class="label">Blocked Outbound Calls</div><div class="value ${blockedCount > 0 ? "warn" : ""}">${blockedCount}</div></div>
-    <div class="card"><div class="label">Project Scan Risk</div><div class="value ${project && project.riskScore >= 60 ? "warn" : ""}">${project ? project.riskScore : "Not scanned"}</div></div>
-    <div class="card"><div class="label">Project Exclusions</div><div class="value">${exclusions.length}</div></div>
-    <div class="card"><div class="label">Custom Rules</div><div class="value">${policy.customSecurityRules.length}</div></div>
-    <div class="card"><div class="label">Allowlist Domains</div><div class="value">${policy.domainAllowlist.length}</div></div>
-    <div class="card"><div class="label">Denylist Domains</div><div class="value">${policy.domainDenylist.length}</div></div>
-  </div>
-
-  <details class="card" open>
-    <summary class="sectionSummary">Human-Readable Local LLM Analysis</summary>
-    <div class="sectionBody">${insightBlock}</div>
-  </details>
-
-  <details class="card" open>
-    <summary class="sectionSummary">Agent Permission Profile</summary>
-    <div class="sectionBody">
-      ${(agentProfile.permissions || []).map((p) => `<span class="chip">${escapeHtml(p)}</span>`).join("") || "-"}
-      <div class="sub">Allowed folders: ${escapeHtml(agentProfile.folders)}</div>
-    </div>
-  </details>
-
-  <details class="card" open>
-    <summary class="sectionSummary">Project Permission and Access Analysis</summary>
-    <div class="sectionBody">
-      <div class="sub">Root: ${escapeHtml(project?.rootPath || "Not scanned")}</div>
-      <div class="sub">Scanned files: ${project?.scannedFiles ?? 0}</div>
-      <div class="sub">Detected system permissions: ${escapeHtml(project?.systemPermissions.join(", ") || "-")}</div>
-      <div class="sub">File/folder access signals: ${escapeHtml(project?.fileAccessSignals.join(", ") || "-")}</div>
-      <div class="sub">Outbound domains in code: ${escapeHtml(project?.outboundDomains.join(", ") || "-")}</div>
-      <table>
-        <thead><tr><th>Severity</th><th>Category</th><th>File</th><th>Detail</th><th>Code</th></tr></thead>
-        <tbody>${projectFindingsRows || '<tr><td colspan="5">No project findings yet. Run "Scan Folder" or "Scan File".</td></tr>'}</tbody>
-      </table>
-    </div>
-  </details>
-
-  <details class="card">
-    <summary class="sectionSummary">Extension Permission and Access Analysis</summary>
-    <div class="sectionBody">
-      <table>
-        <thead><tr><th>Extension</th><th>Risk</th><th>System Permissions</th><th>File Access Signals</th><th>Message Signals</th><th>Custom Rule Hits</th><th>Destinations</th></tr></thead>
-        <tbody>${riskRows || '<tr><td colspan="7">No extension scan results yet.</td></tr>'}</tbody>
-      </table>
-    </div>
-  </details>
-
-  <details class="card">
-    <summary class="sectionSummary">Outbound AI Activity</summary>
-    <div class="sectionBody">
-      <table>
-        <thead><tr><th>Time</th><th>Provider</th><th>Endpoint</th><th>Action</th><th>Reason</th></tr></thead>
-        <tbody>${eventRows || '<tr><td colspan="5">No outbound events recorded.</td></tr>'}</tbody>
-      </table>
-    </div>
-  </details>
-
-  <details class="card">
-    <summary class="sectionSummary">Message Audit (API + Extensions)</summary>
-    <div class="sectionBody">
-      <table>
-        <thead><tr><th>Time</th><th>Source Type</th><th>Source</th><th>Destination</th><th>Status</th><th>Summary</th><th>Detail</th></tr></thead>
-        <tbody>${messageRows || '<tr><td colspan="7">No message audit entries yet.</td></tr>'}</tbody>
-      </table>
-    </div>
-  </details>
-</div>
-<div id="threatOverlay" class="overlay">
-  <div class="modal">
-    <h3>Threat Detail</h3>
-    <div id="threatMeta" class="row"></div>
-    <div id="threatDetail" class="row"></div>
-    <pre id="threatCode">No code segment available.</pre>
-    <button id="threatClose">Close</button>
-  </div>
-</div>
-<script nonce="${nonce}">
-  const vscode = acquireVsCodeApi();
-  const findings = ${findingsJson};
-  document.querySelectorAll('[data-full-command]').forEach((button) => {
-    button.addEventListener('click', () => {
-      vscode.postMessage({ command: button.getAttribute('data-full-command') });
-    });
-  });
-  document.querySelectorAll('[data-threat-index]').forEach((button) => {
-    button.addEventListener('click', () => openThreat(Number(button.getAttribute('data-threat-index'))));
-  });
-  document.getElementById('threatOverlay').addEventListener('click', (event) => {
-    if (event.target.id === 'threatOverlay') {
-      closeThreat();
-    }
-  });
-  document.getElementById('threatClose').addEventListener('click', closeThreat);
-  function openThreat(index) {
-    const finding = findings[index];
-    if (!finding) return;
-    document.getElementById('threatMeta').textContent =
-      'Severity: ' + finding.severity + ' | Category: ' + finding.category + ' | File: ' + finding.filePath + (finding.lineNumber ? (' | Line: ' + finding.lineNumber) : '');
-    document.getElementById('threatDetail').textContent = 'Why flagged: ' + finding.detail;
-    document.getElementById('threatCode').textContent = finding.snippet || 'No code segment available for this finding.';
-    document.getElementById('threatOverlay').classList.add('open');
-  }
-  function closeThreat() {
-    document.getElementById('threatOverlay').classList.remove('open');
-  }
-</script>
-</body>
-</html>`;
-}
-
 function buildAgentProfile(policy: ReturnType<typeof getPolicy>): { permissions: string[]; folders: string } {
   const permissions = [
     "Read workspace files (within scope)",
@@ -951,36 +771,28 @@ function escapeHtml(input: string): string {
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;")
-    .replace(/\"/g, "&quot;")
+    .replace(/"/g, "&quot;")
     .replace(/'/g, "&#039;");
 }
 
-function escapeScriptJson(input: unknown): string {
-  return JSON.stringify(input).replace(/</g, "\\u003c");
-}
-
 function createNonce(): string {
-  return `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 12)}`;
+  return crypto.randomBytes(16).toString("base64");
 }
 
 function renderLocalLlmSetup(
   endpoint: string,
   model: string,
-  surface: "sidebar" | "dashboard" | "tab",
+  surface: "sidebar" | "tab",
   analyzing: boolean
 ): string {
   const compact = surface === "sidebar";
   const heading = compact ? "" : '<div class="pill-label">Local LLM explanation is ready to configure</div>';
   const configureButton = surface === "tab"
     ? `<button type="button" data-command="aiTrustLayer.configureLocalLlm"${analyzing ? " disabled" : ""}>Select Server/Model</button>`
-    : surface === "sidebar"
-      ? `<button type="button" data-sidebar-command="configureLocalLlm"${analyzing ? " disabled" : ""}>Select Server/Model</button>`
-      : `<button type="button" data-full-command="configureLocalLlm"${analyzing ? " disabled" : ""}>Select Server/Model</button>`;
+    : `<button type="button" data-sidebar-command="configureLocalLlm"${analyzing ? " disabled" : ""}>Select Server/Model</button>`;
   const generateButton = surface === "tab"
-    ? `<button type="button" style="--accent: #0f766e" data-command="aiTrustLayer.explainWithLocalLlm"${analyzing ? " disabled" : ""}>${analyzing ? "Analyzing..." : "Generate and Reload"}</button>`
-    : surface === "sidebar"
-      ? `<button type="button" class="primary" data-sidebar-command="explainWithLocalLlm"${analyzing ? " disabled" : ""}>${analyzing ? "Analyzing..." : "Generate and Reload"}</button>`
-      : `<button type="button" class="primary" data-full-command="explainWithLocalLlm"${analyzing ? " disabled" : ""}>${analyzing ? "Analyzing..." : "Generate and Reload"}</button>`;
+    ? `<button type="button" class="primary" data-command="aiTrustLayer.explainWithLocalLlm"${analyzing ? " disabled" : ""}>${analyzing ? "Analyzing..." : "Generate and Reload"}</button>`
+    : `<button type="button" class="primary" data-sidebar-command="explainWithLocalLlm"${analyzing ? " disabled" : ""}>${analyzing ? "Analyzing..." : "Generate and Reload"}</button>`;
   return `
     <div class="llm-setup">
       ${heading}
@@ -1053,7 +865,7 @@ async function exportCustomRules(rules: CustomSecurityRule[], defaultFileName = 
   const target = await vscode.window.showSaveDialog({
     saveLabel: "Export Rules",
     filters: { JSON: ["json"] },
-    defaultUri: vscode.Uri.file(defaultFileName)
+    defaultUri: defaultExportUri(defaultFileName)
   });
 
   if (!target) {
@@ -1061,8 +873,18 @@ async function exportCustomRules(rules: CustomSecurityRule[], defaultFileName = 
   }
 
   const content = JSON.stringify(rules, null, 2);
-  await vscode.workspace.fs.writeFile(target, Buffer.from(content, "utf8"));
+  try {
+    await vscode.workspace.fs.writeFile(target, Buffer.from(content, "utf8"));
+  } catch (error) {
+    vscode.window.showErrorMessage(`Unable to export rules to ${target.fsPath}: ${(error as Error).message}`);
+    return;
+  }
   vscode.window.showInformationMessage(`Exported ${rules.length} custom rules to ${target.fsPath}`);
+}
+
+function defaultExportUri(fileName: string): vscode.Uri {
+  const folder = vscode.workspace.workspaceFolders?.[0];
+  return folder ? vscode.Uri.joinPath(folder.uri, fileName) : vscode.Uri.joinPath(vscode.Uri.file(os.homedir()), fileName);
 }
 
 function getDefaultCustomRules(): CustomSecurityRule[] {
@@ -1098,10 +920,39 @@ async function importCustomRules(existing: CustomSecurityRule[]): Promise<Custom
     return;
   }
 
-  const incoming = parsed.filter(isCustomRule);
-  if (incoming.length === 0) {
+  const wellFormed = parsed.filter(isCustomRule);
+  if (wellFormed.length === 0) {
     vscode.window.showErrorMessage("Import failed: no valid rules found.");
     return;
+  }
+
+  const incoming: CustomSecurityRule[] = [];
+  const skipped: string[] = [];
+  for (const rule of wellFormed) {
+    const problem = validateUserRegex(rule.pattern);
+    if (problem) {
+      skipped.push(`${rule.name}: ${problem}`);
+    } else {
+      incoming.push(rule);
+    }
+  }
+
+  if (incoming.length === 0) {
+    vscode.window.showErrorMessage(`Import failed: every rule has an invalid pattern. ${skipped.join(" ")}`, {
+      modal: true
+    });
+    return;
+  }
+
+  if (skipped.length > 0) {
+    const proceed = await vscode.window.showWarningMessage(
+      `Skipping ${skipped.length} rule(s) with invalid patterns; ${incoming.length} rule(s) can be imported.`,
+      { modal: true, detail: skipped.join("\n") },
+      "Import Valid Rules"
+    );
+    if (proceed !== "Import Valid Rules") {
+      return;
+    }
   }
 
   const strategy = await vscode.window.showQuickPick(["Merge with existing", "Replace existing"], {
@@ -1191,17 +1042,19 @@ function customRuleFormatGuide(): string {
     "Each rule must be a JSON object with these fields:",
     "",
     "- `name`: string",
-    "- `pattern`: string (regular expression source, without surrounding `/.../`)",
+    "- `pattern`: string (regular expression source, without surrounding `/.../`; prefix with `(?i)` for case-insensitive)",
     "- `severity`: one of `high`, `medium`, `low`",
     "- `category`: string",
     "- `target`: one of `project`, `extension`, `both`",
+    "",
+    "Inside JSON, every backslash in the regex must be doubled (`\\s` is written `\\\\s`) and double quotes must be escaped (`\\\"`).",
     "",
     "## Single Rule Example",
     "",
     "```json",
     "{",
     '  "name": "Detect Hardcoded Password",',
-    '  "pattern": "password\\\\s*[:=]\\\\s*[\\\\"\\\'][^\\\\"\\\']+[\\\\"\\\']"',
+    '  "pattern": "password\\\\s*[:=]\\\\s*[\\"\'][^\\"\']+[\\"\']",',
     '  "severity": "high",',
     '  "category": "Secrets",',
     '  "target": "both"',
@@ -1214,21 +1067,21 @@ function customRuleFormatGuide(): string {
     "[",
     "  {",
     '    "name": "Detect Hardcoded Password",',
-    '    "pattern": "password\\\\s*[:=]\\\\s*[\\\\"\\\'][^\\\\"\\\']+[\\\\"\\\']"',
+    '    "pattern": "password\\\\s*[:=]\\\\s*[\\"\'][^\\"\']+[\\"\']",',
     '    "severity": "high",',
     '    "category": "Secrets",',
     '    "target": "both"',
     "  },",
     "  {",
     '    "name": "Dangerous Eval",',
-    '    "pattern": "\\\\beval\\\\s*\\\\("',
+    '    "pattern": "\\\\beval\\\\s*\\\\(",',
     '    "severity": "medium",',
     '    "category": "Code Execution",',
     '    "target": "project"',
     "  }",
     "]",
     "```"
-  ].join("\\n");
+  ].join("\n");
 }
 
 export function deactivateTrustLayer(): void {
@@ -1300,34 +1153,34 @@ export function renderTrustLayerTab(context: vscode.ExtensionContext): string {
       </div>
 
       <div class="actions trust-actions">
-        <button type="button" style="--accent: #0f766e" data-command="aiTrustLayer.analyzeExtensions">Rescan Extensions</button>
-        <button type="button" style="--accent: #65d6ad" data-command="aiTrustLayer.scanProjectFolder">Scan Folder</button>
-        <button type="button" style="--accent: #7aa8ff" data-command="aiTrustLayer.scanProjectFile">Scan File</button>
-        <button type="button" style="--accent: #ff9f6e" data-command="aiTrustLayer.runSafeAgent">Run Safe Agent</button>
-        <button type="button" style="--accent: #ee6b6e" data-command="aiTrustLayer.rollbackLastEdit">Roll Back</button>
+        <button type="button" data-command="aiTrustLayer.analyzeExtensions">Rescan Extensions</button>
+        <button type="button" data-command="aiTrustLayer.scanProjectFolder">Scan Folder</button>
+        <button type="button" data-command="aiTrustLayer.scanProjectFile">Scan File</button>
+        <button type="button" data-command="aiTrustLayer.runSafeAgent">Run Safe Agent</button>
+        <button type="button" data-command="aiTrustLayer.rollbackLastEdit">Roll Back</button>
         <button type="button" data-command="aiTrustLayer.configureScope">Set Scope</button>
         <button type="button" data-command="aiTrustLayer.configureProjectExclusions">Set Exclusions</button>
         <button type="button" data-command="aiTrustLayer.configureLocalLlm">LLM Settings</button>
-        <button type="button" style="--accent: #0f766e" data-command="aiTrustLayer.explainWithLocalLlm">Explain Results</button>
+        <button type="button" class="primary" data-command="aiTrustLayer.explainWithLocalLlm">Explain Results</button>
         <button type="button" data-command="aiTrustLayer.manageCustomRules">Manage Rules</button>
         <button type="button" data-command="aiTrustLayer.openOutboundDataLog">Outbound Log</button>
         <button type="button" data-command="aiTrustLayer.openCurrentRules">Current Rules</button>
       </div>
 
       <section class="summary trust-summary">
-        <div class="metric" style="--metric-accent: #0f766e">
+        <div class="metric">
           <div class="metric-label">Privacy mode</div>
           <div class="metric-value">${policy.privacyMode ? "On" : "Off"}</div>
         </div>
-        <div class="metric" style="--metric-accent: #ee6b6e">
+        <div class="metric">
           <div class="metric-label">High-risk extensions</div>
           <div class="metric-value">${highRiskCount}</div>
         </div>
-        <div class="metric" style="--metric-accent: #ff9f6e">
+        <div class="metric">
           <div class="metric-label">Blocked calls</div>
           <div class="metric-value">${blockedCount}</div>
         </div>
-        <div class="metric" style="--metric-accent: #7aa8ff">
+        <div class="metric">
           <div class="metric-label">Project risk</div>
           <div class="metric-value">${project ? project.riskScore : "Not scanned"}</div>
         </div>

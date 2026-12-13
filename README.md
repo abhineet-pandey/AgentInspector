@@ -60,6 +60,33 @@ Each card also shows:
 - reset time,
 - privacy and permission status.
 
+### Claude Code and Codex session logs
+
+For Claude Code and Codex, the dashboard reads each agent's own session log on this computer, so the figures are what the agent reported rather than estimates:
+
+- **Claude Code**: `~/.claude/projects/<this workspace>/*.jsonl` (or `CLAUDE_CONFIG_DIR`), including subagent logs, from the last 7 days. Turn off with `agentInspector.autoDiscoverClaudeSessions`.
+- **Codex**: `~/.codex/sessions`, limited to sessions that ran inside the open workspace folders (rate limits still come from all sessions, because they are account-wide). Turn off with `agentInspector.autoDiscoverCodexSessions`.
+
+From these logs each card shows:
+
+- **Token mix**: fresh input, cache read, cache write, output and thinking tokens, and the cache hit rate.
+- **Activity**: sessions, prompts, API calls, tool calls, compactions and the most used tools.
+- **Data used**: the files the agent read and changed, the commands it ran (with failures and durations), code searches, web pages, web domains, MCP servers and skills, plus tool errors and how tool calls were permitted. This is what went to the model provider.
+- **Light / Dark mode**: the button at the top right switches the dashboard between light and dark. Choosing the same look as your VS Code theme goes back to following VS Code.
+- **Sessions**: the 20 most recent sessions from the last 7 days, newest first. Each row shows when it ran, its title and, for Claude Code, its live status; opening it shows the first prompt, whole-session tokens and calls, that session's own Data used, and (Claude Code) the subagents it started.
+- **Subagents** (Claude Code): each subagent's type, task, model, tokens, tool calls, files, duration and final report.
+
+Only file paths, commands, queries and URLs are kept (clipped), never file contents or tool output. Logs are read in place, only the bytes appended since the last refresh, and nothing is sent anywhere.
+
+### Live status (optional Claude Code hooks)
+
+Session logs say what an agent did; they cannot say whether it is waiting for you right now. Run `Agent Inspector: Enable Claude Code Live Status` to add hooks to `~/.claude/settings.json`; the Claude Code card then shows whether the session is working, running a tool, waiting for a permission answer, idle or ended, with permission prompt and denial counts.
+
+- The command asks first, saves a backup next to the settings file, and never changes your other hooks.
+- Each hook runs a small local script (`~/.agent-inspector/claude-hook.js`, needs Node.js on PATH) that appends the event name, tool name and a short target (at most 200 characters) to `~/.agent-inspector/claude-events/`. It runs in the background, prints nothing, and cannot block Claude Code or add to its context.
+- `Agent Inspector: Disable Claude Code Live Status` removes only Agent Inspector's entries.
+- Claude Code may need a restart to pick up new hooks, and it runs hooks only in folders you have trusted.
+
 ## Getting Started
 
 1. Install Agent Inspector in VS Code or an Open VSX-compatible editor.
@@ -90,6 +117,8 @@ When a real usage log or manually recorded message tokens are available, those e
 - `Agent Inspector: Stop Agent Session`
 - `Agent Inspector: Record Message Tokens`
 - `Agent Inspector: Reset Token Counters`
+- `Agent Inspector: Enable Claude Code Live Status`
+- `Agent Inspector: Disable Claude Code Live Status`
 - `Agent Inspector: Analyse Local Verdict`
 - `Agent Inspector: Open Security Dashboard`
 - `Agent Inspector: Analyze Installed Extensions`
@@ -111,7 +140,7 @@ When a real usage log or manually recorded message tokens are available, those e
 
 ## Privacy
 
-Agent Inspector does not send background telemetry to external services and does not read private telemetry from Claude, Codex, Gemini, Copilot, Cursor, or other provider extensions. It uses VS Code workspace access, open text documents when enabled, terminal names, local usage files you configure, and any message token numbers you manually enter.
+Agent Inspector does not send background telemetry to external services and does not read data from inside other extensions. It uses VS Code workspace access, open text documents when enabled, terminal names, the Claude Code and Codex session logs stored on this computer (see above), local usage files you configure, and any message token numbers you manually enter. Everything it reads stays on this computer.
 
 Message history is kept in memory for the current extension session. Disable `agentInspector.trackMessageHistory` if you only want live context estimates.
 
@@ -154,6 +183,7 @@ Local LLM explanations use your configured Ollama server and model. The Usage, P
 - `aiTrustLayer.privacyMode`
 - `aiTrustLayer.defaultModelProvider`
 - `aiTrustLayer.cloudEndpoint`
+- `aiTrustLayer.cloudModel`
 - `aiTrustLayer.ollamaEndpoint`
 - `aiTrustLayer.ollamaModel`
 - `aiTrustLayer.ollamaTimeoutSeconds`
@@ -161,6 +191,29 @@ Local LLM explanations use your configured Ollama server and model. The Usage, P
 - `aiTrustLayer.maxProjectScanFiles`
 - `aiTrustLayer.projectScanExclusions`
 - `aiTrustLayer.customSecurityRules`
+
+### Untrusted workspaces
+
+In Restricted Mode (an untrusted workspace), Agent Inspector still shows its dashboard, but these features stay off until you trust the workspace:
+
+- project folder and file scans, and the workspace secret precheck
+- reading usage logs (configured `usageFiles`, Codex sessions, Antigravity logs)
+- local process probing for the Antigravity status API
+- local LLM analysis and the local verdict
+- Safe Agent edits
+
+### Settings a workspace cannot override
+
+So that a cloned repository cannot weaken your protections through its `.vscode/settings.json`, these settings are read only from your user (or remote machine) settings. Values set in workspace or folder settings are ignored:
+
+- `aiTrustLayer.domainAllowlist`, `aiTrustLayer.domainDenylist`
+- `aiTrustLayer.redactionPatterns`, `aiTrustLayer.privacyMode`
+- `aiTrustLayer.defaultModelProvider`, `aiTrustLayer.cloudEndpoint`, `aiTrustLayer.cloudModel`
+- `aiTrustLayer.ollamaEndpoint`, `aiTrustLayer.ollamaModel`
+- `aiTrustLayer.maxScanFilesPerExtension`, `aiTrustLayer.maxProjectScanFiles`, `aiTrustLayer.projectScanExclusions`
+- `agentInspector.usageFiles`, `agentInspector.antigravityStatusApiPath`
+
+`aiTrustLayer.customSecurityRules` can still be set per workspace, but VS Code ignores the workspace value until you trust the workspace. For per-project scan exclusions, use the **Agent Inspector: Configure Project Scan Exclusions** command.
 
 ## Usage Files
 

@@ -1,6 +1,6 @@
 import * as vscode from "vscode";
 import { appendMessageAuditEntry, appendOutboundEvent } from "./audit";
-import { getPolicy } from "./policy";
+import { domainAllowed, getPolicy } from "./policy";
 import { redactText } from "./redaction";
 import { ExtensionRisk, LlmInsight, MessageAuditEntry, OutboundEvent, ProjectAnalysis } from "./types";
 
@@ -64,7 +64,13 @@ export async function configureLocalLlm(context: vscode.ExtensionContext): Promi
   }
 
   const normalizedEndpoint = endpoint.replace(/\/+$/, "");
-  let model = await pickOllamaModel(normalizedEndpoint, current.model);
+  const policy = getPolicy(context);
+  const endpointVerdict = localEndpointAllowed(normalizedEndpoint, policy);
+  if (!endpointVerdict.ok) {
+    void vscode.window.showErrorMessage(`Agent Inspector: ${endpointVerdict.reason || "This endpoint is blocked by the domain policy"}.`);
+    return false;
+  }
+  let model = await pickOllamaModel(normalizedEndpoint, current.model, policy);
   if (!model) {
     model = await vscode.window.showInputBox({
       title: "Local LLM Model",
@@ -78,8 +84,8 @@ export async function configureLocalLlm(context: vscode.ExtensionContext): Promi
     return false;
   }
 
-  await cfg.update("ollamaEndpoint", normalizedEndpoint, vscode.ConfigurationTarget.Workspace);
-  await cfg.update("ollamaModel", model, vscode.ConfigurationTarget.Workspace);
+  await cfg.update("ollamaEndpoint", normalizedEndpoint, vscode.ConfigurationTarget.Global);
+  await cfg.update("ollamaModel", model, vscode.ConfigurationTarget.Global);
   vscode.window.showInformationMessage(`Local LLM set to ${model} at ${normalizedEndpoint}.`);
   return true;
 }
@@ -147,24 +153,52 @@ export async function generateLocalInsightFromPayload(
   });
 
   const endpoint = `${selected.endpoint}/api/generate`;
-  const response = await fetchWithTimeout(endpoint, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body
-  }, policy.localLlm.timeoutSeconds * 1000);
+  const payloadBytes = Buffer.byteLength(body, "utf8");
+  const redactionCount = redacted.redactions.reduce((sum, item) => sum + item.count, 0);
+  const logEvent = (blocked: boolean, reason: string): void => {
+    appendOutboundEvent(context, {
+      timestamp: new Date().toISOString(),
+      endpoint,
+      provider: "local",
+      payloadBytes,
+      redactions: redactionCount,
+      blocked,
+      reason
+    });
+  };
 
-  appendOutboundEvent(context, {
-    timestamp: new Date().toISOString(),
-    endpoint,
-    provider: "local",
-    payloadBytes: body.length,
-    redactions: redacted.redactions.reduce((sum, item) => sum + item.count, 0),
-    blocked: false,
-    reason: "Local Ollama analysis"
-  });
+  const verdict = localEndpointAllowed(endpoint, policy);
+  if (!verdict.ok) {
+    logEvent(true, verdict.reason || "Blocked by domain policy");
+    throw new Error(`Local LLM call blocked: ${verdict.reason || "domain policy"}.`);
+  }
+
+  let response: Response;
+  try {
+    response = await fetchWithTimeout(endpoint, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body
+    }, policy.localLlm.timeoutSeconds * 1000);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    logEvent(false, `Local Ollama analysis failed: ${message}`);
+    throw new Error(`Could not reach the local LLM at ${selected.endpoint}: ${message}`);
+  }
+
+  logEvent(false, response.ok ? "Local Ollama analysis" : `Local Ollama analysis failed: HTTP ${response.status}`);
 
   if (!response.ok) {
-    throw new Error(`Ollama responded with ${response.status} ${response.statusText}.`);
+    let detail = "";
+    try {
+      detail = ((await response.json()) as OllamaGenerateResponse).error || "";
+    } catch {
+      // No JSON body.
+    }
+    if (response.status === 404 && /model/i.test(detail)) {
+      throw new Error(`The model "${selected.model}" is not installed in Ollama. Run "Agent Inspector: Configure Local LLM" to pick an installed model, or run "ollama pull ${selected.model}".`);
+    }
+    throw new Error(`Ollama responded with ${response.status} ${response.statusText}${detail ? `: ${detail}` : ""}.`);
   }
 
   const json = (await response.json()) as OllamaGenerateResponse;
@@ -199,6 +233,25 @@ export async function generateLocalInsightFromPayload(
   };
 }
 
+/**
+ * The denylist always applies. The allowlist is written for cloud endpoints, so a
+ * loopback Ollama server is not blocked just because localhost is missing from it.
+ */
+function localEndpointAllowed(url: string, policy: ReturnType<typeof getPolicy>): { ok: boolean; reason?: string } {
+  let host: string;
+  try {
+    host = new URL(url).hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  } catch {
+    return { ok: false, reason: "Invalid endpoint URL" };
+  }
+  const loopback = host === "localhost" || host === "::1" || /^127\./.test(host);
+  if (!loopback) {
+    return domainAllowed(url, policy);
+  }
+  const denied = policy.domainDenylist.some((d) => host === d || host.endsWith(`.${d}`));
+  return denied ? { ok: false, reason: `Domain denied by policy: ${host}` } : { ok: true };
+}
+
 function getConfiguredLocalLlm(
   endpoint: string,
   model: string
@@ -211,7 +264,10 @@ function getConfiguredLocalLlm(
   return { endpoint: normalizedEndpoint, model: trimmedModel };
 }
 
-async function pickOllamaModel(endpoint: string, currentModel: string): Promise<string | undefined> {
+async function pickOllamaModel(endpoint: string, currentModel: string, policy: ReturnType<typeof getPolicy>): Promise<string | undefined> {
+  if (!localEndpointAllowed(endpoint, policy).ok) {
+    return undefined;
+  }
   try {
     const response = await fetchWithTimeout(`${endpoint}/api/tags`, { method: "GET" }, 3500);
     if (!response.ok) {

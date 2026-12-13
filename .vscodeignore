@@ -6,3 +6,6 @@ node_modules/**
 tsconfig.json
 dist/**/*.map
 *.vsix
+dist/test/**
+media/*.gif
+eslint.config.js

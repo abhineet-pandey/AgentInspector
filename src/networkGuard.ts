@@ -1,7 +1,7 @@
 import * as vscode from "vscode";
 import { appendMessageAuditEntry, appendOutboundEvent } from "./audit";
 import { domainAllowed, getPolicy } from "./policy";
-import { redactText } from "./redaction";
+import { redactTextReversible } from "./redaction";
 
 export async function guardedCloudCall(
   context: vscode.ExtensionContext,
@@ -10,7 +10,11 @@ export async function guardedCloudCall(
   apiKey?: string
 ): Promise<string> {
   const policy = getPolicy(context);
-  const redactResult = redactText(prompt, policy.redactionPatterns);
+  // Reversible redaction: secrets go out as placeholders and are put back into the reply
+  // locally, so the model's output never writes "[REDACTED]" over real values in the file.
+  const redactResult = redactTextReversible(prompt, policy.redactionPatterns);
+  const redactionCount = redactResult.count;
+  const payloadBytes = Buffer.byteLength(redactResult.text, "utf8");
   const domainCheck = domainAllowed(endpoint, policy);
 
   if (!domainCheck.ok) {
@@ -18,8 +22,8 @@ export async function guardedCloudCall(
       timestamp: new Date().toISOString(),
       endpoint,
       provider: "cloud",
-      payloadBytes: redactResult.redactedLength,
-      redactions: redactResult.redactions.reduce((acc, r) => acc + r.count, 0),
+      payloadBytes,
+      redactions: redactionCount,
       blocked: true,
       reason: domainCheck.reason
     });
@@ -37,7 +41,7 @@ export async function guardedCloudCall(
 
   if (policy.privacyMode) {
     const pick = await vscode.window.showWarningMessage(
-      `Privacy mode is ON. Send ${redactResult.redactedLength} bytes to ${new URL(endpoint).hostname}?`,
+      `Privacy mode is ON. Send ${payloadBytes} bytes to ${new URL(endpoint).hostname}?`,
       { modal: true },
       "Allow Once",
       "Cancel"
@@ -47,8 +51,8 @@ export async function guardedCloudCall(
         timestamp: new Date().toISOString(),
         endpoint,
         provider: "cloud",
-        payloadBytes: redactResult.redactedLength,
-        redactions: redactResult.redactions.reduce((acc, r) => acc + r.count, 0),
+        payloadBytes,
+        redactions: redactionCount,
         blocked: true,
         reason: "Privacy mode blocked request"
       });
@@ -73,7 +77,7 @@ export async function guardedCloudCall(
   }
 
   const body = JSON.stringify({
-    model: "gpt-4.1-mini",
+    model: policy.cloudModel,
     input: `Return only the updated file content for this request. No markdown and no commentary.\n${redactResult.text}`
   });
 
@@ -87,8 +91,8 @@ export async function guardedCloudCall(
     timestamp: new Date().toISOString(),
     endpoint,
     provider: "cloud",
-    payloadBytes: body.length,
-    redactions: redactResult.redactions.reduce((acc, r) => acc + r.count, 0),
+    payloadBytes: Buffer.byteLength(body, "utf8"),
+    redactions: redactionCount,
     blocked: false
   });
   appendMessageAuditEntry(context, {
@@ -98,7 +102,7 @@ export async function guardedCloudCall(
     destination: endpoint,
     status: "allowed",
     summary: "Cloud API request sent",
-    detail: `Payload bytes: ${body.length}, redactions: ${redactResult.redactions.length}`
+    detail: `Payload bytes: ${Buffer.byteLength(body, "utf8")}, redactions: ${redactionCount}`
   });
 
   if (!resp.ok) {
@@ -111,7 +115,7 @@ export async function guardedCloudCall(
     throw new Error("Cloud response missing text output in a supported format.");
   }
 
-  return outputText;
+  return redactResult.restore(outputText);
 }
 
 function extractOutputText(json: Record<string, unknown>): string | undefined {

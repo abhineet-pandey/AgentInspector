@@ -37,12 +37,15 @@
     "trust"
   ],
   "activationEvents": [
+    "onStartupFinished",
     "onCommand:agentInspector.showDashboard",
     "onCommand:agentInspector.refresh",
     "onCommand:agentInspector.startSession",
     "onCommand:agentInspector.stopSession",
     "onCommand:agentInspector.recordMessage",
     "onCommand:agentInspector.resetUsage",
+    "onCommand:agentInspector.enableClaudeLiveStatus",
+    "onCommand:agentInspector.disableClaudeLiveStatus",
     "onCommand:agentInspector.analyzeLocalVerdict",
     "onView:aiTrustLayer.sidebar",
     "onCommand:aiTrustLayer.openDashboard",
@@ -66,7 +69,10 @@
   "capabilities": {
     "untrustedWorkspaces": {
       "supported": "limited",
-      "description": "Agent Inspector can open its dashboard in untrusted workspaces, but project scans, local usage-log discovery, process probing, and Safe Agent edits should only be used after trusting the workspace."
+      "description": "Agent Inspector can open its dashboard in untrusted workspaces, but project scans, local usage-log reading, local process probing, LLM analysis of scan results, and Safe Agent edits stay disabled until the workspace is trusted.",
+      "restrictedConfigurations": [
+        "aiTrustLayer.customSecurityRules"
+      ]
     },
     "virtualWorkspaces": {
       "supported": false,
@@ -104,6 +110,16 @@
       {
         "command": "agentInspector.resetUsage",
         "title": "Agent Inspector: Reset Token Counters",
+        "category": "Agent Inspector"
+      },
+      {
+        "command": "agentInspector.enableClaudeLiveStatus",
+        "title": "Agent Inspector: Enable Claude Code Live Status",
+        "category": "Agent Inspector"
+      },
+      {
+        "command": "agentInspector.disableClaudeLiveStatus",
+        "title": "Agent Inspector: Disable Claude Code Live Status",
         "category": "Agent Inspector"
       },
       {
@@ -222,7 +238,7 @@
           "type": "number",
           "default": 128000,
           "minimum": 1000,
-          "description": "Default context window, in tokens, used to calculate remaining context per agent."
+          "description": "Context window, in tokens, for every agent when a provider log does not report one. Leave unset to use each agent's built-in window (for example 200k for Claude Code, 128k for Codex)."
         },
         "agentInspector.charactersPerToken": {
           "type": "number",
@@ -288,6 +304,12 @@
           "default": true,
           "description": "Automatically read Codex session JSONL files from ~/.codex/sessions for exact cumulative token usage, per-query last-token usage, context window, and rate-limit metadata."
         },
+        "agentInspector.autoDiscoverClaudeSessions": {
+          "type": "boolean",
+          "default": true,
+          "scope": "machine",
+          "description": "Read Claude Code session logs for the open workspace from ~/.claude/projects (or CLAUDE_CONFIG_DIR), including subagent logs from the last 7 days: exact input, cache-read, cache-write and output tokens, current context, prompts, tool calls and compactions. Logs are read locally and never sent anywhere."
+        },
         "agentInspector.autoDiscoverAntigravityStatusApi": {
           "type": "boolean",
           "default": true,
@@ -296,7 +318,8 @@
         "agentInspector.antigravityStatusApiPath": {
           "type": "string",
           "default": "/exa.language_server_pb.LanguageServerService/GetUserStatus",
-          "description": "Local Antigravity gRPC-Web JSON endpoint used for User Status quota metadata."
+          "description": "Local Antigravity gRPC-Web JSON endpoint used for User Status quota metadata.",
+          "scope": "machine"
         },
         "agentInspector.antigravityModels": {
           "type": "array",
@@ -388,7 +411,8 @@
               "agentId",
               "filePath"
             ]
-          }
+          },
+          "scope": "machine"
         },
         "aiTrustLayer.domainAllowlist": {
           "type": "array",
@@ -396,7 +420,8 @@
             "type": "string"
           },
           "default": [],
-          "description": "Only these domains are allowed for cloud AI calls. When empty, all domains are allowed unless they are denylisted."
+          "description": "Only these domains are allowed for cloud AI calls. When empty, all domains are allowed unless they are denylisted.",
+          "scope": "machine"
         },
         "aiTrustLayer.domainDenylist": {
           "type": "array",
@@ -407,7 +432,8 @@
             "pastebin.com",
             "ngrok.io"
           ],
-          "description": "Domains blocked for outbound AI calls."
+          "description": "Domains blocked for outbound AI calls.",
+          "scope": "machine"
         },
         "aiTrustLayer.redactionPatterns": {
           "type": "array",
@@ -415,17 +441,19 @@
             "type": "string"
           },
           "default": [
-            "(?:api[_-]?key)\\s*[:=]\\s*[A-Za-z0-9_\\-]{12,}",
-            "secret\\s*[:=]\\s*[A-Za-z0-9_\\-]{8,}",
-            "token\\s*[:=]\\s*[A-Za-z0-9_\\-]{8,}",
-            "-----BEGIN (RSA|OPENSSH|EC|DSA) PRIVATE KEY-----"
+            "(?i)api[_-]?key\\s*[:=]\\s*[\"']?[A-Za-z0-9_\\-]{12,}",
+            "(?i)secret\\s*[:=]\\s*[\"']?[A-Za-z0-9_\\-]{8,}",
+            "(?i)token\\s*[:=]\\s*[\"']?[A-Za-z0-9_\\-]{8,}",
+            "(?i)-----BEGIN (RSA|OPENSSH|EC|DSA) PRIVATE KEY-----"
           ],
-          "description": "Regex patterns scrubbed before any network AI request."
+          "description": "Regex patterns scrubbed before any network AI request.",
+          "scope": "machine"
         },
         "aiTrustLayer.privacyMode": {
           "type": "boolean",
           "default": true,
-          "description": "When enabled, cloud requests are blocked unless explicitly approved per request."
+          "description": "When enabled, cloud requests are blocked unless explicitly approved per request.",
+          "scope": "machine"
         },
         "aiTrustLayer.defaultModelProvider": {
           "type": "string",
@@ -434,22 +462,32 @@
             "cloud"
           ],
           "default": "local",
-          "description": "Default model provider for Safe Agent mode."
+          "description": "Default model provider for Safe Agent mode.",
+          "scope": "machine"
         },
         "aiTrustLayer.cloudEndpoint": {
           "type": "string",
           "default": "https://api.openai.com/v1/responses",
-          "description": "Cloud AI endpoint used when provider is cloud."
+          "description": "Cloud AI endpoint used when provider is cloud.",
+          "scope": "machine"
+        },
+        "aiTrustLayer.cloudModel": {
+          "type": "string",
+          "default": "gpt-4.1-mini",
+          "description": "Model name sent to the cloud endpoint by Safe Agent mode.",
+          "scope": "machine"
         },
         "aiTrustLayer.ollamaEndpoint": {
           "type": "string",
           "default": "http://localhost:11434",
-          "description": "Local Ollama server used to explain Agent Inspector scan results."
+          "description": "Local Ollama server used to explain Agent Inspector scan results.",
+          "scope": "machine"
         },
         "aiTrustLayer.ollamaModel": {
           "type": "string",
           "default": "llama3.1",
-          "description": "Ollama model used to turn scan logs and findings into human-readable explanations."
+          "description": "Ollama model used to turn scan logs and findings into human-readable explanations.",
+          "scope": "machine"
         },
         "aiTrustLayer.ollamaTimeoutSeconds": {
           "type": "number",
@@ -460,12 +498,14 @@
         "aiTrustLayer.maxScanFilesPerExtension": {
           "type": "number",
           "default": 120,
-          "description": "Maximum files scanned per installed extension for risk signals."
+          "description": "Maximum files scanned per installed extension for risk signals.",
+          "scope": "machine"
         },
         "aiTrustLayer.maxProjectScanFiles": {
           "type": "number",
           "default": 3000,
-          "description": "Maximum files scanned in a project folder analysis."
+          "description": "Maximum files scanned in a project folder analysis.",
+          "scope": "machine"
         },
         "aiTrustLayer.projectScanExclusions": {
           "type": "array",
@@ -473,7 +513,8 @@
             "type": "string"
           },
           "default": [],
-          "description": "Absolute paths excluded from project scans (can be combined with UI exclusions)."
+          "description": "Absolute paths excluded from project scans (can be combined with UI exclusions).",
+          "scope": "machine"
         },
         "aiTrustLayer.customSecurityRules": {
           "type": "array",
@@ -597,7 +638,10 @@
     }
   },
   "scripts": {
+    "vscode:prepublish": "npm run compile",
     "compile": "tsc -p ./",
+    "test": "npm run compile && node --test dist/test/",
+    "lint": "eslint src",
     "watch": "tsc -watch -p ./",
     "verify:publishers": "node scripts/verify-publishers.js",
     "prepublish:check": "npm run verify:publishers && npm run compile && npm run package && npm run package:ovsx",
@@ -606,10 +650,13 @@
     "publish:ovsx": "npm run package:ovsx && ovsx publish agent-inspector-0.0.1-openvsx.vsix"
   },
   "devDependencies": {
+    "@eslint/js": "^9.39.5",
     "@types/node": "^22.15.0",
     "@types/vscode": "^1.92.0",
     "@vscode/vsce": "^3.2.1",
+    "eslint": "^9.39.5",
     "ovsx": "^0.10.0",
-    "typescript": "^5.8.3"
+    "typescript": "^5.8.3",
+    "typescript-eslint": "^8.75.0"
   }
 }

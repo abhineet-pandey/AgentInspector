@@ -1,3 +1,4 @@
+import * as crypto from 'crypto';
 import * as fs from 'fs';
 import * as http from 'http';
 import * as https from 'https';
@@ -6,11 +7,18 @@ import * as path from 'path';
 import { exec } from 'child_process';
 import { promisify } from 'util';
 import * as vscode from 'vscode';
-import { getLlmInsight, saveLlmInsight } from './audit';
+import { getLlmInsight, getProjectExclusions, saveLlmInsight } from './audit';
 import { generateLocalInsightFromPayload } from './llmAnalyzer';
 import { activateTrustLayer, deactivateTrustLayer, renderTrustLayerTab } from './trustLayer';
 import { getPolicy } from './policy';
 import { LlmInsight } from './types';
+import { isWorkspaceTrusted, requireTrustedWorkspace } from './workspaceTrust';
+import { DASHBOARD_CSS } from './dashboardTheme';
+import { checkIgnoredWorkspaceSettings } from './settingsMigration';
+import { ClaudeSessionStore, ClaudeSessionSummary, discoverClaudeSessionFiles, totalTokens } from './claudeSessions';
+import { AgentActivity, mergeActivity, topEntries } from './agentActivity';
+import { codexActivityFromText } from './codexActivity';
+import { HookSessionStatus, claudeSettingsPath, hooksInstalled, installClaudeHooks, readClaudeSettings, readHookStatuses, uninstallClaudeHooks } from './claudeHooks';
 
 const execAsync = promisify(exec);
 
@@ -27,7 +35,85 @@ interface AgentProfile {
   explanation: string;
 }
 
+/** Detailed usage numbers, where a provider log exposes them (Claude Code sessions do). */
+interface UsageAnalytics {
+  freshInputTokens: number;
+  cacheReadTokens: number;
+  cacheWriteTokens: number;
+  outputTokens: number;
+  thinkingTokens: number;
+  apiCalls: number;
+  userPrompts: number;
+  toolCalls: number;
+  compactions: number;
+  webRequests: number;
+  sessions: number;
+  subagentSessions: number;
+  toolsByName: Record<string, number>;
+  firstAt?: number;
+  lastAt?: number;
+}
+
+/** One Claude Code session file, for linking subagent logs to the calls that started them. */
+interface ClaudeSessionMeta {
+  sessionId: string;
+  isSubagent: boolean;
+  title?: string;
+  firstPrompt?: string;
+  lastReply?: string;
+  model?: string;
+  tokens: number;
+  apiCalls: number;
+  toolCalls: number;
+  firstAt?: number;
+  lastAt?: number;
+  filesRead: number;
+  filesChanged: number;
+  commands: number;
+}
+
+interface SubagentView {
+  agentId?: string;
+  agentType: string;
+  description: string;
+  model?: string;
+  status: string;
+  startedAt: number;
+  durationMs?: number;
+  tokens?: number;
+  apiCalls?: number;
+  toolCalls?: number;
+  filesRead?: number;
+  filesChanged?: number;
+  commands?: number;
+  task?: string;
+  report?: string;
+}
+
+/** One agent session (a Claude Code conversation or a Codex rollout) and what it used. */
+interface SessionView {
+  id: string;
+  title: string;
+  firstPrompt?: string;
+  startedAt?: number;
+  lastAt?: number;
+  model?: string;
+  /** Whole-session totals, subagents included; Reset does not apply to them. */
+  tokens: number;
+  modelCalls?: number;
+  toolCalls?: number;
+  activity?: AgentActivity;
+  subagents: SubagentView[];
+  live?: HookSessionStatus;
+}
+
 interface AgentSnapshot {
+  analytics?: UsageAnalytics;
+  activity?: AgentActivity;
+  subagents?: SubagentView[];
+  sessions?: SessionView[];
+  liveStatus?: HookSessionStatus;
+  liveStatusAvailable?: boolean;
   id: string;
   name: string;
   source: AgentSource;
@@ -92,7 +178,14 @@ interface UsageFileSignal {
   readAt: number;
   contextWindow?: number;
   contextTokens?: number;
+  /** When contextTokens was observed (latest token_count event), to pick the newest session. */
+  contextObservedAt?: number;
   rateLimits?: RateLimitSnapshot[];
+  analytics?: UsageAnalytics;
+  activity?: AgentActivity;
+  claudeSession?: ClaudeSessionMeta;
+  /** The folder the session ran in, when its log records one (Codex session_meta). */
+  cwd?: string;
 }
 
 interface RateLimitSnapshot {
@@ -260,6 +353,11 @@ interface UrgentPrecheckItem {
 
 const manualSessions = new Map<string, { name: string; createdAt: number }>();
 const resetMarkers = new Map<string, number>();
+// Usage-file totals are cumulative, so a reset records what the files held at that moment.
+// The suppressed multiset hides the messages seen at reset even when a growing log
+// re-timestamps entries that carry no timestamp of their own.
+const resetBaselines = new Map<string, { tokens: number; credits: number; suppressed: Map<string, number> }>();
+let messageSequence = 0;
 const messageRecords: MessageRecord[] = [];
 let lastAntigravityStatusSignals: AntigravityStatusSignal[] = [];
 let lastAntigravityStatusDiagnostic: SourceDiagnostic | undefined;
@@ -273,7 +371,7 @@ const AGENT_PROFILES: AgentProfile[] = [
     keywords: ['claude'],
     extensionKeywords: ['claude'],
     accent: '#ff9f6e',
-    explanation: 'Tracks Claude-like terminal or manual sessions, then estimates visible workspace context against a 200k token window.'
+    explanation: 'Reads Claude Code session logs for this workspace (~/.claude/projects, including subagents, last 7 days): exact input, cache and output tokens per API call, current context, prompts, tool calls and compactions. Falls back to an open-editor estimate when no session log exists.'
   },
   {
     id: 'codex',
@@ -369,16 +467,50 @@ let workspaceUrgentItems: UrgentPrecheckItem[] = [];
 let workspaceUrgentScanKey = '';
 let workspaceUrgentScanAt = 0;
 let workspaceUrgentScanPromise: Promise<void> | undefined;
+// Bumped whenever on-disk content or folders change, so a scan that started earlier is not kept as fresh.
+let workspaceUrgentScanGeneration = 0;
+let refreshInFlight: Promise<void> | undefined;
+let refreshQueued = false;
+let refreshQueuedForce = false;
+let antigravityServer: AntigravityServerInfo | undefined;
+let antigravityDiscoveredAt = 0;
+let antigravityStatusCheckedAt = 0;
+// Process discovery starts PowerShell/ps and netstat/lsof, so it runs rarely; the status
+// request to an already-found server is a single local HTTP call.
+const ANTIGRAVITY_DISCOVERY_INTERVAL_MS = 60000;
+const ANTIGRAVITY_STATUS_INTERVAL_MS = 15000;
+const TYPING_REFRESH_DELAY_MS = 1000;
+// Usage files (Codex sessions, Antigravity logs, configured usageFiles) are read in the
+// background and parsed only when their mtime or size changes; snapshots use the cache.
+interface CachedUsageFile {
+  mtimeMs: number;
+  size: number;
+  signal: UsageFileSignal | undefined;
+}
+const usageFileCache = new Map<string, CachedUsageFile>();
+let usageFileSignalsCache: UsageFileSignal[] = [];
+let discoveredUsageFiles: UsageFileConfig[] = [];
+let usageDiscoveryAt = 0;
+const USAGE_DISCOVERY_INTERVAL_MS = 60000;
 
 const WORKSPACE_URGENT_SCAN_TTL_MS = 300000;
 const WORKSPACE_URGENT_MAX_FILES = 300;
 const WORKSPACE_URGENT_MAX_BYTES = 256000;
+/** The dashboard's own Light/Dark choice; unset means it follows the VS Code theme. */
+const DASHBOARD_THEME_KEY = 'agentInspector.dashboardTheme';
+
+function dashboardThemeOverride(): 'light' | 'dark' | undefined {
+  const value = extensionContext?.globalState.get<string>(DASHBOARD_THEME_KEY);
+  return value === 'light' || value === 'dark' ? value : undefined;
+}
+
 const DASHBOARD_COMMANDS = new Set([
   'refresh',
   'recordMessage',
   'resetUsage',
   'agentInspector.analyzeLocalVerdict',
   'agentInspector.openUrgentLeak',
+  'agentInspector.enableClaudeLiveStatus',
   'aiTrustLayer.configureLocalLlm',
   'aiTrustLayer.analyzeExtensions',
   'aiTrustLayer.scanProjectFolder',
@@ -403,42 +535,79 @@ export function activate(context: vscode.ExtensionContext): void {
 
   context.subscriptions.push(
     vscode.commands.registerCommand('agentInspector.showDashboard', () => showDashboard(context)),
-    vscode.commands.registerCommand('agentInspector.refresh', () => void refreshDashboard()),
+    vscode.commands.registerCommand('agentInspector.refresh', () => {
+      antigravityStatusCheckedAt = 0;
+      antigravityDiscoveredAt = 0;
+      return refreshDashboard();
+    }),
     vscode.commands.registerCommand('agentInspector.startSession', () => startManualSession()),
     vscode.commands.registerCommand('agentInspector.stopSession', () => stopManualSession()),
     vscode.commands.registerCommand('agentInspector.recordMessage', () => recordMessageUsage()),
     vscode.commands.registerCommand('agentInspector.resetUsage', () => resetUsageCounters()),
+    vscode.commands.registerCommand('agentInspector.enableClaudeLiveStatus', () => enableClaudeLiveStatus()),
+    vscode.commands.registerCommand('agentInspector.disableClaudeLiveStatus', () => disableClaudeLiveStatus()),
     vscode.commands.registerCommand('agentInspector.analyzeLocalVerdict', () => analyzeLocalDashboardVerdict()),
     vscode.window.onDidChangeActiveTextEditor(() => scheduleRefresh()),
     vscode.workspace.onDidChangeTextDocument((event) => {
-      if (event.document.uri.scheme === 'file') {
-        workspaceUrgentScanAt = 0;
+      // Only editor documents affect the context estimate; output channels and other
+      // virtual documents change constantly. The workspace scan reads from disk, so it
+      // is invalidated on save, not on every keystroke.
+      const scheme = event.document.uri.scheme;
+      if (event.contentChanges.length > 0 && (scheme === 'file' || scheme === 'untitled')) {
+        scheduleRefresh(TYPING_REFRESH_DELAY_MS);
       }
-      scheduleRefresh();
     }),
     vscode.workspace.onDidSaveTextDocument((document) => {
       if (document.uri.scheme === 'file') {
-        workspaceUrgentScanAt = 0;
+        invalidateWorkspaceUrgentScan();
       }
       scheduleRefresh(0);
     }),
+    vscode.workspace.onDidGrantWorkspaceTrust(() => {
+      void checkIgnoredWorkspaceSettings(context).catch(() => undefined);
+      invalidateWorkspaceUrgentScan();
+      usageDiscoveryAt = 0;
+      antigravityStatusCheckedAt = 0;
+      scheduleRefresh(0);
+    }),
     vscode.workspace.onDidChangeWorkspaceFolders(() => {
+      invalidateWorkspaceUrgentScan();
       workspaceUrgentItems = [];
-      workspaceUrgentScanKey = '';
-      workspaceUrgentScanAt = 0;
       scheduleRefresh(0);
     }),
     vscode.window.onDidOpenTerminal(() => scheduleRefresh()),
     vscode.window.onDidCloseTerminal(() => scheduleRefresh()),
     vscode.workspace.onDidChangeConfiguration((event) => {
       if (event.affectsConfiguration('agentInspector')) {
-        configureAutoRefresh(context);
+        if (event.affectsConfiguration('agentInspector.autoRefreshSeconds')) {
+          configureAutoRefresh();
+        }
+        if (
+          event.affectsConfiguration('agentInspector.autoDiscoverCodexSessions')
+          || event.affectsConfiguration('agentInspector.autoDiscoverAntigravityLogs')
+        ) {
+          usageDiscoveryAt = 0;
+        }
+        if (event.affectsConfiguration('agentInspector.autoDiscoverAntigravityStatusApi')) {
+          antigravityServer = undefined;
+          antigravityDiscoveredAt = 0;
+          antigravityStatusCheckedAt = 0;
+        }
         scheduleRefresh(0);
       }
-    })
+    }),
+    {
+      dispose: () => {
+        if (refreshTimer) {
+          clearInterval(refreshTimer);
+          refreshTimer = undefined;
+        }
+      }
+    }
   );
 
-  configureAutoRefresh(context);
+  configureAutoRefresh();
+  void checkIgnoredWorkspaceSettings(context).catch(() => undefined);
   if (vscode.workspace.getConfiguration('agentInspector').get<boolean>('openDashboardOnStartup', false)) {
     showDashboard(context);
   } else {
@@ -559,7 +728,7 @@ async function recordMessageUsage(): Promise<void> {
   const creditsUsed = estimateCredits(totalTokens);
 
   messageRecords.unshift({
-    id: `message:${Date.now()}:${agent.id}`,
+    id: `message:${agent.id}:${Date.now()}:${++messageSequence}`,
     agentId: agent.id,
     promptTokens,
     responseTokens,
@@ -589,15 +758,33 @@ async function resetUsageCounters(): Promise<void> {
     return;
   }
 
+  // Read the logs now so the baseline includes calls made since the last refresh.
+  await refreshUsageFileSignals();
   const resetAt = Date.now();
+  const usageSignals = getUsageFileSignals();
+  const recordBaseline = (agentId: string): void => {
+    const signals = usageSignals.filter((signal) => signal.agentId === agentId);
+    const suppressed = new Map<string, number>();
+    for (const message of dedupeMessages(signals.flatMap((signal) => signal.messages))) {
+      const key = messageContentKey(message);
+      suppressed.set(key, (suppressed.get(key) || 0) + 1);
+    }
+    resetBaselines.set(agentId, {
+      tokens: signals.reduce((sum, signal) => sum + signal.tokens, 0),
+      credits: signals.reduce((sum, signal) => sum + signal.creditsUsed, 0),
+      suppressed
+    });
+  };
 
   if (picked.id === 'all') {
     for (const profile of AGENT_PROFILES) {
       resetMarkers.set(profile.id, resetAt);
+      recordBaseline(profile.id);
     }
     messageRecords.splice(0, messageRecords.length);
   } else {
     resetMarkers.set(picked.id, resetAt);
+    recordBaseline(picked.id);
     for (let index = messageRecords.length - 1; index >= 0; index -= 1) {
       if (messageRecords[index].agentId === picked.id) {
         messageRecords.splice(index, 1);
@@ -619,7 +806,7 @@ function validateTokenInput(value: string): string | undefined {
   return undefined;
 }
 
-function configureAutoRefresh(context: vscode.ExtensionContext): void {
+function configureAutoRefresh(): void {
   if (refreshTimer) {
     clearInterval(refreshTimer);
     refreshTimer = undefined;
@@ -633,14 +820,6 @@ function configureAutoRefresh(context: vscode.ExtensionContext): void {
   }
 
   refreshTimer = setInterval(() => void refreshDashboard(), seconds * 1000);
-  context.subscriptions.push({
-    dispose: () => {
-      if (refreshTimer) {
-        clearInterval(refreshTimer);
-        refreshTimer = undefined;
-      }
-    }
-  });
 }
 
 function scheduleRefresh(delay = 250): void {
@@ -668,6 +847,9 @@ function showDashboard(context: vscode.ExtensionContext): void {
         localResourceRoots: [context.extensionUri]
       }
     );
+    // Content arrives after the first async refresh; until then show a page that already
+    // carries a CSP, so the webview never loads a document without one.
+    dashboard.webview.html = `<!doctype html><html><head><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline';"></head><body style="font-family: var(--vscode-font-family); color: var(--vscode-foreground); padding: 16px;">Loading Agent Inspector…</body></html>`;
 
     dashboard.onDidDispose(() => {
       dashboard = undefined;
@@ -676,7 +858,14 @@ function showDashboard(context: vscode.ExtensionContext): void {
     });
 
     dashboard.webview.onDidReceiveMessage((message: { command?: string; filePath?: string; lineNumber?: number }) => {
-      if (message.command && !DASHBOARD_COMMANDS.has(message.command) && !['modalOpen', 'modalClosed', 'userActive'].includes(message.command)) {
+      if (message.command && !DASHBOARD_COMMANDS.has(message.command) && !['modalOpen', 'modalClosed', 'userActive', 'setTheme'].includes(message.command)) {
+        return;
+      }
+
+      if (message.command === 'setTheme') {
+        // The page has already switched; remember it for the next render. 'auto' follows VS Code.
+        const theme = (message as { theme?: string }).theme;
+        void context.globalState.update(DASHBOARD_THEME_KEY, theme === 'light' || theme === 'dark' ? theme : undefined);
         return;
       }
 
@@ -687,7 +876,13 @@ function showDashboard(context: vscode.ExtensionContext): void {
       }
 
       if (message.command?.startsWith('aiTrustLayer.') && DASHBOARD_COMMANDS.has(message.command)) {
-        void vscode.commands.executeCommand(message.command).then(() => refreshDashboard(true));
+        void vscode.commands.executeCommand(message.command).then(
+          () => refreshDashboard(true),
+          (error: unknown) => {
+            vscode.window.showErrorMessage(`Agent Inspector: ${error instanceof Error ? error.message : String(error)}`);
+            return refreshDashboard(true);
+          }
+        );
       }
 
       if (message.command === 'modalOpen') {
@@ -715,6 +910,10 @@ function showDashboard(context: vscode.ExtensionContext): void {
         void analyzeLocalDashboardVerdict();
       }
 
+      if (message.command === 'agentInspector.enableClaudeLiveStatus') {
+        void enableClaudeLiveStatus();
+      }
+
       if (message.command === 'agentInspector.openUrgentLeak') {
         void openUrgentLeakLocation(message.filePath, message.lineNumber);
       }
@@ -727,6 +926,15 @@ function showDashboard(context: vscode.ExtensionContext): void {
 async function openUrgentLeakLocation(filePath: string | undefined, lineNumber: number | undefined): Promise<void> {
   if (!filePath) {
     vscode.window.showWarningMessage('No file location is available for this urgent item.');
+    return;
+  }
+
+  // The path comes from the webview: only open files this scan reported, inside the workspace.
+  const requested = comparablePath(filePath);
+  const reported = workspaceUrgentItems.some((item) => item.filePath && comparablePath(item.filePath) === requested);
+  const insideWorkspace = (vscode.workspace.workspaceFolders || []).some((folder) => isPathInside(requested, comparablePath(folder.uri.fsPath)));
+  if (!reported || !insideWorkspace) {
+    vscode.window.showWarningMessage('Agent Inspector only opens files reported by the current workspace scan.');
     return;
   }
 
@@ -745,6 +953,9 @@ async function openUrgentLeakLocation(filePath: string | undefined, lineNumber: 
 
 async function analyzeLocalDashboardVerdict(): Promise<void> {
   if (localVerdictAnalyzing) {
+    return;
+  }
+  if (!requireTrustedWorkspace('Local verdict analysis')) {
     return;
   }
   localVerdictAnalyzing = true;
@@ -841,8 +1052,41 @@ function contextOrThrow(): vscode.ExtensionContext {
   return extensionContext;
 }
 
-async function refreshDashboard(forceWebview = false): Promise<void> {
+/**
+ * Runs at most one refresh at a time. A request that arrives while one is running queues a
+ * single follow-up run (keeping any forceWebview), and its caller waits for that run.
+ * Never rejects: errors are logged so that fire-and-forget callers cannot leak rejections.
+ */
+function refreshDashboard(forceWebview = false): Promise<void> {
+  if (refreshInFlight) {
+    refreshQueued = true;
+    refreshQueuedForce = refreshQueuedForce || forceWebview;
+    return refreshInFlight;
+  }
+
+  refreshInFlight = (async () => {
+    let force = forceWebview;
+    try {
+      do {
+        refreshQueued = false;
+        refreshQueuedForce = false;
+        try {
+          await performRefresh(force);
+        } catch (error) {
+          console.error('Agent Inspector refresh failed:', error);
+        }
+        force = refreshQueuedForce;
+      } while (refreshQueued);
+    } finally {
+      refreshInFlight = undefined;
+    }
+  })();
+  return refreshInFlight;
+}
+
+async function performRefresh(forceWebview: boolean): Promise<void> {
   await refreshWorkspaceUrgentPrecheck(false);
+  await refreshUsageFileSignals();
   await refreshAntigravityStatusSignals();
   const snapshots = getAgentSnapshots();
   updateStatusBar(snapshots);
@@ -850,6 +1094,8 @@ async function refreshDashboard(forceWebview = false): Promise<void> {
 
   if (dashboard && (forceWebview || !userIsReading)) {
     dashboard.webview.html = renderDashboard(snapshots, renderTrustLayerTab(extensionContext));
+    // Replacing the HTML closes any open modal; the new page reports a new one itself.
+    dashboardModalOpen = false;
   }
 }
 
@@ -861,13 +1107,14 @@ function updateStatusBar(snapshots: AgentSnapshot[]): void {
     return;
   }
 
-  const totalUsed = activeSnapshots.reduce((sum, agent) => sum + agent.contextPressureTokens, 0);
-  const totalRemaining = activeSnapshots.reduce((sum, agent) => sum + agent.remainingTokens, 0);
-  const remainingPercent = Math.round((totalRemaining / Math.max(1, totalUsed + totalRemaining)) * 100);
-  statusBar.text = `$(circle-filled) Agent Inspector ${remainingPercent}%`;
+  // Agents share the same open-editor estimate, so summing them would count it repeatedly.
+  // Show the agent closest to its context limit instead.
+  const peak = peakContextAgent(activeSnapshots);
+  const remainingPercent = Math.max(0, 100 - peak.contextUsedPercent);
+  statusBar.text = `$(circle-filled) ${peak.name} ${remainingPercent}% left`;
   statusBar.color = contextReserveColor(remainingPercent);
   statusBar.tooltip = [
-    `Agent Inspector: ${remainingPercent}% context left`,
+    `Agent Inspector: ${peak.name} has ${remainingPercent}% context left (the highest usage among active agents)`,
     ...activeSnapshots.map((agent) => {
       const context = `${agent.name}: ${agent.contextUsedPercent}% context used, ${formatTokenCount(agent.remainingTokens)} left`;
       const rate = agent.rateLimitUsedPercent !== undefined
@@ -882,6 +1129,10 @@ function updateStatusBar(snapshots: AgentSnapshot[]): void {
   statusBar.show();
 }
 
+function peakContextAgent(agents: AgentSnapshot[]): AgentSnapshot {
+  return agents.reduce((peak, agent) => (agent.contextUsedPercent > peak.contextUsedPercent ? agent : peak));
+}
+
 function contextReserveColor(remainingPercent: number): string {
   if (remainingPercent >= 50) {
     return '#55c48b';
@@ -894,11 +1145,27 @@ function contextReserveColor(remainingPercent: number): string {
   return '#ee6b6e';
 }
 
+function latestContextUsageSignal(signals: UsageFileSignal[]): UsageFileSignal | undefined {
+  let latest: UsageFileSignal | undefined;
+  for (const signal of signals) {
+    if (!signal.contextTokens) {
+      continue;
+    }
+    if (!latest || (signal.contextObservedAt || 0) > (latest.contextObservedAt || 0)) {
+      latest = signal;
+    }
+  }
+  return latest;
+}
+
 function getAgentSnapshots(): AgentSnapshot[] {
   const config = vscode.workspace.getConfiguration('agentInspector');
   const includeOpenDocuments = config.get<boolean>('includeOpenDocuments', true);
   const showUninstalledAgents = config.get<boolean>('showUninstalledAgents', false);
   const showWorkspaceEstimateForInstalledAgents = config.get<boolean>('showWorkspaceEstimateForInstalledAgents', true);
+  // Each profile knows its own window; the setting overrides them only when the user set it.
+  const contextWindowSetting = config.inspect<number>('defaultContextWindow');
+  const configuredContextWindow = contextWindowSetting?.globalValue ?? contextWindowSetting?.workspaceValue ?? contextWindowSetting?.workspaceFolderValue;
 
   const details = includeOpenDocuments ? getOpenDocumentDetails() : [];
   const accessTelemetry = getModelAccessTelemetry(includeOpenDocuments);
@@ -914,7 +1181,10 @@ function getAgentSnapshots(): AgentSnapshot[] {
   return AGENT_PROFILES.flatMap((profile) => {
     const matchedTerminals = terminalAgents.filter((agent) => profileMatches(profile, agent.name));
     const matchedManual = manualAgents.filter((agent) => profileMatches(profile, agent.name));
-    const matchedUsageFiles = usageFileSignals.filter((signal) => signal.agentId === profile.id);
+    const agentUsageFiles = usageFileSignals.filter((signal) => signal.agentId === profile.id);
+    // Like Claude Code (whose logs are found per project), sessions that ran in another folder
+    // are left out. Rate limits are account-wide, so they still use every session.
+    const matchedUsageFiles = agentUsageFiles.filter(signalInWorkspace);
     const matchedExtensions = extensionSignals.filter((signal) => signal.agentId === profile.id);
     const matchedStatusSignals = statusSignals.filter((signal) => signal.agentId === profile.id);
     const hasUsageFile = matchedUsageFiles.length > 0;
@@ -934,31 +1204,54 @@ function getAgentSnapshots(): AgentSnapshot[] {
     const sessionTokens = matchedManual.reduce((sum, agent) => sum + estimateManualSessionTokens(agent.id), 0);
     const resetAt = resetMarkers.get(profile.id);
     const manualMessages = getMessageRecords(profile.id, resetAt);
-    const usageMessages = getUsageFileMessages(matchedUsageFiles, resetAt);
+    const baseline = resetBaselines.get(profile.id);
+    const usageMessages = getUsageFileMessages(matchedUsageFiles, resetAt, baseline?.suppressed);
     const messages = [...manualMessages, ...usageMessages].sort((a, b) => b.createdAt - a.createdAt);
     const models = getModelBreakdown(profile, messages, configuredAntigravityModels, matchedStatusSignals, accessTelemetry);
     const manualMessageTokens = manualMessages.reduce((sum, message) => sum + message.totalTokens, 0);
     const messageTokens = messages.reduce((sum, message) => sum + message.totalTokens, 0);
-    const fileTokens = matchedUsageFiles.reduce((sum, signal) => sum + signal.tokens, 0);
-    const fileCredits = matchedUsageFiles.reduce((sum, signal) => sum + signal.creditsUsed, 0);
+    const rawFileTokens = matchedUsageFiles.reduce((sum, signal) => sum + signal.tokens, 0);
+    const fileTokens = sinceBaseline(rawFileTokens, baseline?.tokens);
+    const fileCredits = sinceBaseline(matchedUsageFiles.reduce((sum, signal) => sum + signal.creditsUsed, 0), baseline?.credits);
     const statusCreditsUsed = getStatusCreditsUsed(matchedStatusSignals);
     const creditsUsed = manualMessages.reduce((sum, message) => sum + message.creditsUsed, 0) + fileCredits + statusCreditsUsed;
     const statusQuota = summarizeStatusQuota(matchedStatusSignals);
-    const rateLimit = getRateLimitClock(matchedUsageFiles, statusQuota);
-    const hasExactTokenSource = fileTokens > 0 || manualMessageTokens > 0;
+    const rateLimit = getRateLimitClock(agentUsageFiles, statusQuota);
+    const hasExactTokenSource = rawFileTokens > 0 || manualMessageTokens > 0;
     const workspaceEstimateTokens = hasWorkspaceEstimate && !hasExactTokenSource ? sharedTokens : 0;
-    const usageContextTokens = matchedUsageFiles.reduce((largest, signal) => Math.max(largest, signal.contextTokens || 0), 0);
+    // Current context comes from the most recently active session, not the largest value
+    // across every session ever recorded (an old, long session would otherwise set it).
+    const latestContextSignal = latestContextUsageSignal(matchedUsageFiles);
+    const usageContextTokens = latestContextSignal?.contextTokens || 0;
     const observedTokens = (usageContextTokens || workspaceEstimateTokens) + sessionTokens;
-    const usageContextWindow = matchedUsageFiles.reduce((largest, signal) => Math.max(largest, signal.contextWindow || 0), 0);
-    const contextWindow = usageContextWindow || profile.contextWindow;
-    const usedTokens = observedTokens + fileTokens + manualMessageTokens;
+    const usageContextWindow = latestContextSignal?.contextWindow
+      || matchedUsageFiles.reduce((largest, signal) => Math.max(largest, signal.contextWindow || 0), 0);
+    const contextWindow = usageContextWindow || (configuredContextWindow && configuredContextWindow > 0 ? configuredContextWindow : profile.contextWindow);
+    // Usage-file totals are cumulative and already include the turn that sets the current
+    // context, so the context is only added when no usage-file total exists.
+    // Raw totals decide this: after a reset the total is 0 but the log still covers the context.
+    const contextTokensInTotal = rawFileTokens > 0 ? 0 : usageContextTokens;
+    const usedTokens = (contextTokensInTotal || workspaceEstimateTokens) + sessionTokens + fileTokens + manualMessageTokens;
     const contextPressureTokens = usageContextTokens || usedTokens;
     const remainingTokens = Math.max(0, contextWindow - contextPressureTokens);
     const contextUsedPercent = contextWindow === 0 ? 0 : Math.min(100, Math.round((contextPressureTokens / contextWindow) * 100));
     const percentUsed = contextUsedPercent;
     const isActive = hasProviderSignal || messageTokens > 0 || hasWorkspaceEstimate;
 
+    const newestMainSession = matchedUsageFiles
+      .map((signal) => signal.claudeSession)
+      .filter((session): session is ClaudeSessionMeta => Boolean(session) && !session?.isSubagent)
+      .sort((a, b) => (b.lastAt || 0) - (a.lastAt || 0))[0];
+    const subagents = profile.id === 'claude' ? buildSubagentViews(matchedUsageFiles) : [];
+    const sessions = buildSessionViews(profile.id, matchedUsageFiles);
+
     return [{
+      analytics: mergeAnalytics(matchedUsageFiles.map((signal) => signal.analytics)),
+      activity: mergeActivity(matchedUsageFiles.map((signal) => signal.activity)),
+      subagents: subagents.length > 0 ? subagents : undefined,
+      sessions: sessions.length > 0 ? sessions : undefined,
+      liveStatus: newestMainSession ? claudeHookStatuses.get(newestMainSession.sessionId) : undefined,
+      liveStatusAvailable: profile.id === 'claude' ? claudeHooksEnabled : undefined,
       id: profile.id,
       name: profile.name,
       source,
@@ -1268,8 +1561,29 @@ function getMessageRecords(agentId: string, resetAt?: number): MessageRecord[] {
   return messageRecords.filter((message) => message.agentId === agentId && (!resetAt || message.createdAt >= resetAt));
 }
 
-function getUsageFileMessages(signals: UsageFileSignal[], resetAt?: number): MessageRecord[] {
-  return dedupeMessages(signals.flatMap((signal) => signal.messages.filter((message) => !resetAt || message.createdAt >= resetAt)));
+function getUsageFileMessages(signals: UsageFileSignal[], resetAt?: number, suppressed?: Map<string, number>): MessageRecord[] {
+  const remaining = new Map(suppressed || []);
+  return dedupeMessages(signals.flatMap((signal) => signal.messages)).filter((message) => {
+    const key = messageContentKey(message);
+    const hidden = remaining.get(key) || 0;
+    if (hidden > 0) {
+      remaining.set(key, hidden - 1);
+      return false;
+    }
+    return !resetAt || message.createdAt >= resetAt;
+  });
+}
+
+function messageContentKey(message: MessageRecord): string {
+  return [message.agentId, message.modelName || '', message.note, message.promptTokens, message.responseTokens, message.totalTokens].join('|');
+}
+
+/** Tokens since a reset. A total below the baseline means the log rotated, so it is all new. */
+function sinceBaseline(total: number, baseline: number | undefined): number {
+  if (!baseline) {
+    return total;
+  }
+  return total >= baseline ? total - baseline : total;
 }
 
 function dedupeMessages(messages: MessageRecord[]): MessageRecord[] {
@@ -1502,11 +1816,32 @@ async function refreshAntigravityStatusSignals(): Promise<void> {
   if (!enabled) {
     lastAntigravityStatusSignals = [];
     lastAntigravityStatusDiagnostic = undefined;
+    antigravityServer = undefined;
     return;
   }
 
+  if (!isWorkspaceTrusted()) {
+    lastAntigravityStatusSignals = [];
+    lastAntigravityStatusDiagnostic = {
+      label: 'Antigravity local status API',
+      status: 'missing',
+      note: 'Local process probing is paused until you trust this workspace.'
+    };
+    return;
+  }
+
+  const now = Date.now();
+  if (now - antigravityStatusCheckedAt < ANTIGRAVITY_STATUS_INTERVAL_MS) {
+    return; // keep the last result
+  }
+  antigravityStatusCheckedAt = now;
+
   try {
-    const server = await discoverAntigravityServer();
+    if (!antigravityServer && now - antigravityDiscoveredAt >= ANTIGRAVITY_DISCOVERY_INTERVAL_MS) {
+      antigravityDiscoveredAt = now;
+      antigravityServer = await discoverAntigravityServer();
+    }
+    const server = antigravityServer;
 
     if (!server) {
       lastAntigravityStatusSignals = [];
@@ -1529,6 +1864,9 @@ async function refreshAntigravityStatusSignals(): Promise<void> {
         : 'Connected, but the User Status response did not include model quota rows.'
     };
   } catch (error) {
+    // The cached server may have restarted on another port or token: rediscover next time.
+    antigravityServer = undefined;
+    antigravityDiscoveredAt = 0;
     lastAntigravityStatusSignals = [];
     lastAntigravityStatusDiagnostic = {
       label: 'Antigravity local status API',
@@ -1628,32 +1966,79 @@ function parseAntigravityProcessCommand(commandLine: string, pid: number): { pid
 
 async function getListeningPortsForProcess(pid: number, extensionPort: number): Promise<number[]> {
   const ports = new Set<number>();
+  let listed = false;
 
-  if (extensionPort > 0) {
-    ports.add(extensionPort);
-  }
-
-  const command = process.platform === 'win32'
-    ? `netstat -ano | findstr "${pid}" | findstr "LISTENING"`
-    : `lsof -nP -a -iTCP -sTCP:LISTEN -p ${pid}`;
-
-  try {
-    const { stdout } = await execAsync(command, { timeout: 5000 });
-    const regex = /(?:TCP|UDP)\s+(?:\*|[\d.]+|\[[\da-f:]+\]):(\d+)\s+\(LISTEN\)|(?:127\.0\.0\.1|0\.0\.0\.0|\[::1?\]):(\d+)\s+\S+\s+LISTENING/gi;
+  if (process.platform === 'win32') {
+    try {
+      // Parsed here rather than piped through findstr: findstr "<pid>" matched the pid as a
+      // substring of ports and other pids, which sent the CSRF token to unrelated processes.
+      const { stdout } = await execAsync('netstat -ano', { timeout: 5000, windowsHide: true });
+      for (const port of parseWindowsNetstatListeningPorts(stdout, pid)) {
+        ports.add(port);
+      }
+      listed = true;
+    } catch {
+      // netstat unavailable; handled below.
+    }
+  } else {
+    let stdout = '';
+    try {
+      // lsof -a -p already limits the output to sockets owned by this pid.
+      stdout = (await execAsync(`lsof -nP -a -iTCP -sTCP:LISTEN -p ${pid}`, { timeout: 5000 })).stdout;
+      listed = true;
+    } catch (error) {
+      // lsof exits 1 when the process has no listening sockets: that is still an answer.
+      // A missing lsof (ENOENT, code 127) or a timeout is not.
+      if ((error as { code?: unknown }).code === 1) {
+        listed = true;
+        stdout = String((error as { stdout?: unknown }).stdout || '');
+      }
+    }
+    const regex = /TCP\s+(?:\*|[\d.]+|\[[\da-f:]+\]):(\d+)\s+\(LISTEN\)/gi;
     let match: RegExpExecArray | null;
-
     while ((match = regex.exec(stdout)) !== null) {
-      const port = Number(match[1] || match[2]);
-
+      const port = Number(match[1]);
       if (Number.isInteger(port) && port > 0) {
         ports.add(port);
       }
     }
-  } catch {
-    // The command-line port is still worth probing even when lsof/netstat is unavailable.
+  }
+
+  // The probe sends the CSRF token, so it goes only to ports this pid is known to own.
+  // --extension_server_port names a port the process connects to (owned by the extension
+  // host), so it is used only when the socket listing itself is unavailable.
+  if (!listed && extensionPort > 0) {
+    ports.add(extensionPort);
   }
 
   return [...ports].sort((a, b) => a - b);
+}
+
+/**
+ * Loopback-reachable TCP ports that `pid` is listening on, from `netstat -ano` output.
+ * Columns: Proto, Local Address, Foreign Address, State, PID. The PID must equal `pid`
+ * exactly. A listening socket is recognised by its foreign address ending in ":0", which
+ * netstat prints the same way in every language (the State column is translated).
+ */
+function parseWindowsNetstatListeningPorts(stdout: string, pid: number): number[] {
+  const ports: number[] = [];
+  for (const line of stdout.split(/\r?\n/)) {
+    const columns = line.trim().split(/\s+/);
+    if (columns.length < 5 || columns[0].toUpperCase() !== 'TCP') {
+      continue;
+    }
+    const [, local, foreign] = columns;
+    if (Number(columns[columns.length - 1]) !== pid || !foreign.endsWith(':0')) {
+      continue;
+    }
+    // IPv4 loopback/any, and IPv6 loopback/any (a dual-stack [::] listener also accepts 127.0.0.1).
+    const match = /^(127\.0\.0\.1|0\.0\.0\.0|\[::1?\]):(\d+)$/.exec(local);
+    const port = match ? Number(match[2]) : NaN;
+    if (Number.isInteger(port) && port > 0 && !ports.includes(port)) {
+      ports.push(port);
+    }
+  }
+  return ports;
 }
 
 async function probeAntigravityPort(port: number, csrfToken: string): Promise<AntigravityServerInfo | undefined> {
@@ -1805,16 +2190,56 @@ function inferAgentIdFromAntigravityModel(label: string, modelId = ''): string {
   return 'antigravity';
 }
 
+let claudeSessionStore = new ClaudeSessionStore();
+let claudeHooksEnabled = false;
+let claudeHookStatuses = new Map<string, HookSessionStatus>();
+let discoveredClaudeSessionFiles: string[] = [];
+const CLAUDE_SESSION_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+const CLAUDE_SESSION_MAX_FILES = 30;
+
+/** Usage-file signals from the last background read (see refreshUsageFileSignals). */
 function getUsageFileSignals(): UsageFileSignal[] {
+  return isWorkspaceTrusted() ? usageFileSignalsCache : [];
+}
+
+/**
+ * Reads usage files without blocking the extension host: async file I/O, the directory
+ * walk at most every USAGE_DISCOVERY_INTERVAL_MS, and a file is only re-read and re-parsed
+ * when its mtime or size changed. Unchanged files cost one stat per refresh.
+ */
+async function refreshUsageFileSignals(): Promise<void> {
+  if (!isWorkspaceTrusted()) {
+    usageFileSignalsCache = [];
+    usageFileCache.clear();
+    discoveredUsageFiles = [];
+    usageDiscoveryAt = 0;
+    claudeSessionStore = new ClaudeSessionStore();
+    discoveredClaudeSessionFiles = [];
+    return;
+  }
+
   const config = vscode.workspace.getConfiguration('agentInspector');
+  const now = Date.now();
+
+  if (now - usageDiscoveryAt >= USAGE_DISCOVERY_INTERVAL_MS) {
+    usageDiscoveryAt = now;
+    const codexSessionFiles = config.get<boolean>('autoDiscoverCodexSessions', true) ? await discoverCodexSessionFiles() : [];
+    const antigravityLogFiles = config.get<boolean>('autoDiscoverAntigravityLogs', true) ? await discoverAntigravityUsageFiles() : [];
+    discoveredUsageFiles = [
+      ...antigravityLogFiles.filter((usageFile) => codexSessionFiles.length === 0 || usageFile.agentId !== 'codex'),
+      ...codexSessionFiles
+    ];
+    discoveredClaudeSessionFiles = config.get<boolean>('autoDiscoverClaudeSessions', true)
+      ? await discoverClaudeSessionFiles(
+        (vscode.workspace.workspaceFolders || []).map((folder) => folder.uri.fsPath),
+        { maxAgeMs: CLAUDE_SESSION_MAX_AGE_MS, maxFiles: CLAUDE_SESSION_MAX_FILES }
+      )
+      : [];
+  }
+
   const usageFiles = config.get<UsageFileConfig[]>('usageFiles', []);
-  const codexSessionFiles = config.get<boolean>('autoDiscoverCodexSessions', true) ? discoverCodexSessionFiles() : [];
-  const antigravityLogFiles = config.get<boolean>('autoDiscoverAntigravityLogs', true) ? discoverAntigravityUsageFiles() : [];
-  const discoveredUsageFiles = [
-    ...antigravityLogFiles.filter((usageFile) => codexSessionFiles.length === 0 || usageFile.agentId !== 'codex'),
-    ...codexSessionFiles
-  ];
   const signals: UsageFileSignal[] = [];
+  const liveKeys = new Set<string>();
 
   for (const usageFile of [...discoveredUsageFiles, ...usageFiles]) {
     const profile = AGENT_PROFILES.find((candidate) => candidate.id === usageFile.agentId);
@@ -1824,40 +2249,376 @@ function getUsageFileSignals(): UsageFileSignal[] {
     }
 
     const resolvedPath = resolveConfiguredPath(usageFile.filePath);
-    const signal = readUsageFile(profile, resolvedPath, usageFile.format || 'auto');
+    const format = usageFile.format || 'auto';
+    const key = `${profile.id}|${format}|${resolvedPath}`;
+    liveKeys.add(key);
+
+    let stat: fs.Stats;
+    try {
+      stat = await fs.promises.stat(resolvedPath);
+    } catch {
+      usageFileCache.delete(key);
+      continue;
+    }
+
+    if (!stat.isFile()) {
+      continue;
+    }
+
+    const cached = usageFileCache.get(key);
+    let signal: UsageFileSignal | undefined;
+
+    if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
+      // Unchanged since the last parse; it was just checked, so that is the read time.
+      signal = cached.signal ? { ...cached.signal, readAt: Date.now() } : undefined;
+    } else {
+      try {
+        const content = await fs.promises.readFile(resolvedPath, 'utf8');
+        signal = parseUsageFileContent(profile, resolvedPath, format, content, stat.mtimeMs);
+      } catch {
+        signal = undefined;
+      }
+      usageFileCache.set(key, { mtimeMs: stat.mtimeMs, size: stat.size, signal });
+    }
 
     if (signal) {
       signals.push(signal);
     }
   }
 
-  return signals;
-}
-
-function discoverCodexSessionFiles(): UsageFileConfig[] {
-  const sessionsRoot = path.join(os.homedir(), '.codex', 'sessions');
-
-  if (!fs.existsSync(sessionsRoot)) {
-    return [];
+  for (const key of [...usageFileCache.keys()]) {
+    if (!liveKeys.has(key)) {
+      usageFileCache.delete(key);
+    }
   }
 
-  return findFiles(sessionsRoot, 5, (candidate) => path.basename(candidate).startsWith('rollout-') && candidate.endsWith('.jsonl'))
-    .map((filePath) => ({
-      agentId: 'codex',
-      filePath,
-      format: 'jsonl' as const
-    }));
+  for (const summary of await claudeSessionStore.refresh(discoveredClaudeSessionFiles)) {
+    signals.push(claudeSummaryToSignal(summary));
+  }
+  await refreshClaudeHookState();
+
+  usageFileSignalsCache = signals;
 }
 
-function discoverAntigravityUsageFiles(): UsageFileConfig[] {
-  const logsRoot = path.join(os.homedir(), 'Library', 'Application Support', 'Antigravity', 'logs');
+/** Whether our hooks are in Claude's settings, and the live status they have logged. */
+async function refreshClaudeHookState(): Promise<void> {
+  try {
+    claudeHooksEnabled = hooksInstalled(readClaudeSettings(claudeSettingsPath()));
+  } catch {
+    claudeHooksEnabled = false;
+  }
+  claudeHookStatuses = claudeHooksEnabled ? await readHookStatuses(CLAUDE_SESSION_MAX_AGE_MS) : new Map();
+}
+
+async function enableClaudeLiveStatus(): Promise<void> {
+  const settingsPath = claudeSettingsPath();
+  const choice = await vscode.window.showWarningMessage(
+    'Enable Claude Code live status?',
+    {
+      modal: true,
+      detail: `This adds hook entries to ${settingsPath} (a backup is saved next to it). For each Claude Code event, a small local script appends the event name, tool name and a short target (file path or command, max 200 characters) to ~/.agent-inspector/claude-events. It never records file contents or tool output, sends nothing over the network, and prints nothing to Claude. Your other hooks are left as they are. Requires Node.js on PATH. Claude Code may need a restart, and hooks only run in folders you have trusted in Claude Code.`
+    },
+    'Enable'
+  );
+  if (choice !== 'Enable') {
+    return;
+  }
+  try {
+    await execAsync('node --version', { timeout: 5000, windowsHide: true });
+  } catch {
+    vscode.window.showErrorMessage('Node.js was not found on PATH, so Claude Code could not run the logger. Install Node.js and try again.');
+    return;
+  }
+  try {
+    const { backupPath } = installClaudeHooks(settingsPath);
+    vscode.window.showInformationMessage(`Claude Code live status enabled.${backupPath ? ` Previous settings saved to ${backupPath}.` : ''} New Claude Code sessions will report live status.`);
+  } catch (error) {
+    vscode.window.showErrorMessage(`Could not update ${settingsPath}: ${error instanceof Error ? error.message : String(error)}. Nothing was changed.`);
+  }
+  await refreshClaudeHookState();
+  void refreshDashboard(true);
+}
+
+async function disableClaudeLiveStatus(): Promise<void> {
+  const settingsPath = claudeSettingsPath();
+  try {
+    const { backupPath } = uninstallClaudeHooks(settingsPath);
+    vscode.window.showInformationMessage(`Claude Code live status disabled; only Agent Inspector's hook entries were removed.${backupPath ? ` Previous settings saved to ${backupPath}.` : ''}`);
+  } catch (error) {
+    vscode.window.showErrorMessage(`Could not update ${settingsPath}: ${error instanceof Error ? error.message : String(error)}. Nothing was changed.`);
+  }
+  await refreshClaudeHookState();
+  void refreshDashboard(true);
+}
+
+/** Started subagents, merged with what their own log files say (task, report, usage). */
+function buildSubagentViews(signals: UsageFileSignal[]): SubagentView[] {
+  const sessions = new Map<string, ClaudeSessionMeta>();
+  for (const signal of signals) {
+    if (signal.claudeSession?.isSubagent) {
+      sessions.set(signal.claudeSession.sessionId.replace(/^agent-/, ''), signal.claudeSession);
+    }
+  }
+  const views: SubagentView[] = [];
+  const linked = new Set<string>();
+  for (const signal of signals) {
+    if (signal.claudeSession?.isSubagent) {
+      continue;
+    }
+    for (const launch of signal.activity?.subagentLaunches || []) {
+      const session = launch.agentId ? sessions.get(launch.agentId) : undefined;
+      if (launch.agentId) {
+        linked.add(launch.agentId);
+      }
+      const running = launch.status === 'running in background' && session?.lastAt && Date.now() - session.lastAt < 60000;
+      views.push({
+        agentId: launch.agentId,
+        agentType: launch.agentType,
+        description: launch.description,
+        model: launch.model || session?.model,
+        status: session && launch.status === 'running in background' ? (running ? 'running' : 'finished') : launch.status === 'completed' || !launch.status ? 'finished' : launch.status,
+        startedAt: launch.at,
+        durationMs: launch.durationMs ?? (session?.firstAt && session.lastAt ? session.lastAt - session.firstAt : undefined),
+        tokens: session?.tokens ?? launch.tokens,
+        apiCalls: session?.apiCalls,
+        toolCalls: session?.toolCalls ?? launch.toolCalls,
+        filesRead: session?.filesRead,
+        filesChanged: session?.filesChanged,
+        commands: session?.commands,
+        task: session?.firstPrompt,
+        report: session?.lastReply
+      });
+    }
+  }
+  // Subagent logs whose start was not seen (for example, the parent log is older than the window).
+  for (const [agentId, session] of sessions) {
+    if (linked.has(agentId)) {
+      continue;
+    }
+    views.push({
+      agentId,
+      agentType: 'subagent',
+      description: session.firstPrompt ? session.firstPrompt.split('\n')[0].slice(0, 120) : agentId,
+      model: session.model,
+      status: 'finished',
+      startedAt: session.firstAt || 0,
+      durationMs: session.firstAt && session.lastAt ? session.lastAt - session.firstAt : undefined,
+      tokens: session.tokens,
+      apiCalls: session.apiCalls,
+      toolCalls: session.toolCalls,
+      filesRead: session.filesRead,
+      filesChanged: session.filesChanged,
+      commands: session.commands,
+      task: session.firstPrompt,
+      report: session.lastReply
+    });
+  }
+  return views.sort((a, b) => b.startedAt - a.startedAt);
+}
+
+const MAX_SESSION_ROWS = 20;
+
+function firstLine(text: string | undefined, max = 120): string {
+  const line = (text || '').split('\n').map((part) => part.trim()).find(Boolean) || '';
+  return line.length > max ? `${line.slice(0, max - 1)}…` : line;
+}
+
+/**
+ * One row per session. A Claude Code session is its main log plus the subagent logs stored
+ * under <session id>/subagents/; a Codex session is one rollout file. Only logs that carry
+ * activity data (Claude Code, Codex) become sessions.
+ */
+function buildSessionViews(agentId: string, signals: UsageFileSignal[]): SessionView[] {
+  const withActivity = signals.filter((signal) => signal.activity);
+  let views: SessionView[];
+  if (agentId === 'claude') {
+    const subagentsBySession = new Map<string, UsageFileSignal[]>();
+    for (const signal of withActivity) {
+      if (signal.claudeSession?.isSubagent) {
+        const parentId = path.basename(path.dirname(path.dirname(signal.filePath)));
+        subagentsBySession.set(parentId, [...(subagentsBySession.get(parentId) || []), signal]);
+      }
+    }
+    views = withActivity
+      .filter((signal) => signal.claudeSession && !signal.claudeSession.isSubagent)
+      .map((main) => {
+        const meta = main.claudeSession as ClaudeSessionMeta;
+        const group = [main, ...(subagentsBySession.get(meta.sessionId) || [])];
+        return {
+          id: meta.sessionId,
+          title: meta.title || firstLine(meta.firstPrompt) || `Session ${meta.sessionId.slice(0, 8)}`,
+          firstPrompt: meta.firstPrompt,
+          startedAt: meta.firstAt,
+          lastAt: meta.lastAt,
+          model: meta.model,
+          tokens: group.reduce((sum, signal) => sum + signal.tokens, 0),
+          modelCalls: group.reduce((sum, signal) => sum + (signal.claudeSession?.apiCalls || 0), 0),
+          toolCalls: group.reduce((sum, signal) => sum + (signal.claudeSession?.toolCalls || 0), 0),
+          activity: mergeActivity(group.map((signal) => signal.activity)),
+          subagents: buildSubagentViews(group),
+          live: claudeHookStatuses.get(meta.sessionId)
+        };
+      });
+  } else {
+    views = withActivity.map((signal) => {
+      const ordered = signal.messages.slice().sort((a, b) => a.createdAt - b.createdAt);
+      const prompt = ordered.find((message) => message.userQuestion)?.userQuestion;
+      const fileName = path.basename(signal.filePath).replace(/\.jsonl?$/i, '');
+      return {
+        id: fileName,
+        title: firstLine(prompt) || fileName,
+        firstPrompt: prompt,
+        startedAt: ordered[0]?.createdAt,
+        lastAt: ordered[ordered.length - 1]?.createdAt,
+        model: ordered[ordered.length - 1]?.modelName,
+        tokens: signal.tokens,
+        modelCalls: ordered.length || undefined,
+        activity: signal.activity,
+        subagents: []
+      };
+    });
+  }
+  return views
+    .sort((a, b) => (b.lastAt || 0) - (a.lastAt || 0))
+    .slice(0, MAX_SESSION_ROWS);
+}
+
+/** Claude Code reports exact usage per API call; these become one usage signal per session file. */
+function claudeSummaryToSignal(summary: ClaudeSessionSummary): UsageFileSignal {
+  const totals = summary.totals;
+  const kind = summary.isSubagent ? 'Claude Code subagent' : 'Claude Code session';
+  const noteParts = [
+    `${summary.apiCalls} API calls`,
+    `${summary.userPrompts} prompts`,
+    `${summary.toolCalls} tool calls`,
+    ...(summary.compactions > 0 ? [`${summary.compactions} compactions`] : [])
+  ];
+  return {
+    agentId: 'claude',
+    filePath: summary.filePath,
+    tokens: totalTokens(totals),
+    promptTokens: totals.input + totals.cacheRead + totals.cacheWrite,
+    responseTokens: totals.output,
+    creditsUsed: 0,
+    messages: summary.recentCalls.map((call) => usageFileMessage(
+      'claude',
+      summary.title || (summary.isSubagent ? 'Subagent call' : 'Claude Code call'),
+      call.input + call.cacheRead + call.cacheWrite,
+      call.output,
+      totalTokens(call),
+      0,
+      call.at,
+      call.model,
+      true,
+      undefined,
+      call.prompt
+    )),
+    note: `${kind}${summary.title ? ` "${summary.title}"` : ''}: ${noteParts.join(', ')}.`,
+    readAt: Date.now(),
+    activity: summary.activity,
+    claudeSession: {
+      sessionId: summary.sessionId,
+      isSubagent: summary.isSubagent,
+      title: summary.title,
+      firstPrompt: summary.firstPrompt,
+      lastReply: summary.lastReply,
+      model: topEntries(Object.fromEntries(Object.entries(summary.byModel).map(([model, value]) => [model, value.calls])), 1)[0]?.[0],
+      tokens: totalTokens(totals),
+      apiCalls: summary.apiCalls,
+      toolCalls: summary.toolCalls,
+      firstAt: summary.firstAt,
+      lastAt: summary.lastAt,
+      filesRead: Object.keys(summary.activity.filesRead).length,
+      filesChanged: Object.keys(summary.activity.filesChanged).length,
+      commands: summary.activity.commandCount
+    },
+    // A subagent has its own context; the agent's context figure follows the main session.
+    contextTokens: summary.isSubagent ? undefined : summary.latestContext?.tokens,
+    contextObservedAt: summary.isSubagent ? undefined : summary.latestContext?.at,
+    // Context beyond 200k only happens on the 1M-token window.
+    contextWindow: summary.isSubagent ? undefined : summary.peakContext > 200000 ? 1000000 : 200000,
+    analytics: {
+      freshInputTokens: totals.input,
+      cacheReadTokens: totals.cacheRead,
+      cacheWriteTokens: totals.cacheWrite,
+      outputTokens: totals.output,
+      thinkingTokens: totals.thinking,
+      apiCalls: summary.apiCalls,
+      userPrompts: summary.userPrompts,
+      toolCalls: summary.toolCalls,
+      compactions: summary.compactions,
+      webRequests: summary.webRequests,
+      sessions: summary.isSubagent ? 0 : 1,
+      subagentSessions: summary.isSubagent ? 1 : 0,
+      toolsByName: { ...summary.toolsByName },
+      firstAt: summary.firstAt,
+      lastAt: summary.lastAt
+    }
+  };
+}
+
+function mergeAnalytics(items: Array<UsageAnalytics | undefined>): UsageAnalytics | undefined {
+  const present = items.filter((item): item is UsageAnalytics => Boolean(item));
+  if (present.length === 0) {
+    return undefined;
+  }
+  const merged: UsageAnalytics = {
+    freshInputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 0, thinkingTokens: 0,
+    apiCalls: 0, userPrompts: 0, toolCalls: 0, compactions: 0, webRequests: 0,
+    sessions: 0, subagentSessions: 0, toolsByName: {}
+  };
+  for (const item of present) {
+    merged.freshInputTokens += item.freshInputTokens;
+    merged.cacheReadTokens += item.cacheReadTokens;
+    merged.cacheWriteTokens += item.cacheWriteTokens;
+    merged.outputTokens += item.outputTokens;
+    merged.thinkingTokens += item.thinkingTokens;
+    merged.apiCalls += item.apiCalls;
+    merged.userPrompts += item.userPrompts;
+    merged.toolCalls += item.toolCalls;
+    merged.compactions += item.compactions;
+    merged.webRequests += item.webRequests;
+    merged.sessions += item.sessions;
+    merged.subagentSessions += item.subagentSessions;
+    for (const [name, count] of Object.entries(item.toolsByName)) {
+      merged.toolsByName[name] = (merged.toolsByName[name] || 0) + count;
+    }
+    if (item.firstAt) {
+      merged.firstAt = merged.firstAt ? Math.min(merged.firstAt, item.firstAt) : item.firstAt;
+    }
+    if (item.lastAt) {
+      merged.lastAt = merged.lastAt ? Math.max(merged.lastAt, item.lastAt) : item.lastAt;
+    }
+  }
+  return merged;
+}
+
+async function discoverCodexSessionFiles(): Promise<UsageFileConfig[]> {
+  const sessionsRoot = path.join(os.homedir(), '.codex', 'sessions');
+  const files = await findFiles(sessionsRoot, 5, (candidate) => path.basename(candidate).startsWith('rollout-') && candidate.endsWith('.jsonl'));
+
+  return files.map((filePath) => ({
+    agentId: 'codex',
+    filePath,
+    format: 'jsonl' as const
+  }));
+}
+
+function antigravityLogsRoot(): string {
+  if (process.platform === 'win32') {
+    return path.join(process.env.APPDATA || path.join(os.homedir(), 'AppData', 'Roaming'), 'Antigravity', 'logs');
+  }
+  if (process.platform === 'darwin') {
+    return path.join(os.homedir(), 'Library', 'Application Support', 'Antigravity', 'logs');
+  }
+  return path.join(process.env.XDG_CONFIG_HOME || path.join(os.homedir(), '.config'), 'Antigravity', 'logs');
+}
+
+async function discoverAntigravityUsageFiles(): Promise<UsageFileConfig[]> {
+  const logsRoot = antigravityLogsRoot();
   const configs: UsageFileConfig[] = [];
 
-  if (!fs.existsSync(logsRoot)) {
-    return configs;
-  }
-
-  for (const filePath of findFiles(logsRoot, 8, (candidate) => candidate.endsWith(path.join('openai.chatgpt', 'Codex.log')))) {
+  for (const filePath of await findFiles(logsRoot, 8, (candidate) => candidate.endsWith(path.join('openai.chatgpt', 'Codex.log')))) {
     configs.push({
       agentId: 'codex',
       filePath,
@@ -1867,7 +2628,7 @@ function discoverAntigravityUsageFiles(): UsageFileConfig[] {
 
   const antigravityLogNames = new Set<string>();
 
-  for (const filePath of findFiles(logsRoot, 8, (candidate) => candidate.endsWith(path.join('google.antigravity', 'Antigravity.log')) || path.basename(candidate) === 'cloudcode.log')) {
+  for (const filePath of await findFiles(logsRoot, 8, (candidate) => candidate.endsWith(path.join('google.antigravity', 'Antigravity.log')) || path.basename(candidate) === 'cloudcode.log')) {
     if (antigravityLogNames.has(filePath)) {
       continue;
     }
@@ -1883,10 +2644,11 @@ function discoverAntigravityUsageFiles(): UsageFileConfig[] {
   return configs;
 }
 
-function findFiles(root: string, maxDepth: number, predicate: (filePath: string) => boolean): string[] {
+/** Async directory walk; a missing root simply yields no files. */
+async function findFiles(root: string, maxDepth: number, predicate: (filePath: string) => boolean): Promise<string[]> {
   const results: string[] = [];
 
-  function visit(currentPath: string, depth: number): void {
+  async function visit(currentPath: string, depth: number): Promise<void> {
     if (depth > maxDepth) {
       return;
     }
@@ -1894,7 +2656,7 @@ function findFiles(root: string, maxDepth: number, predicate: (filePath: string)
     let entries: fs.Dirent[];
 
     try {
-      entries = fs.readdirSync(currentPath, { withFileTypes: true });
+      entries = await fs.promises.readdir(currentPath, { withFileTypes: true });
     } catch {
       return;
     }
@@ -1903,14 +2665,14 @@ function findFiles(root: string, maxDepth: number, predicate: (filePath: string)
       const entryPath = path.join(currentPath, entry.name);
 
       if (entry.isDirectory()) {
-        visit(entryPath, depth + 1);
+        await visit(entryPath, depth + 1);
       } else if (entry.isFile() && predicate(entryPath)) {
         results.push(entryPath);
       }
     }
   }
 
-  visit(root, 0);
+  await visit(root, 0);
   return results;
 }
 
@@ -1923,32 +2685,24 @@ function resolveConfiguredPath(filePath: string): string {
     .replace(/^~(?=$|\/|\\)/, os.homedir());
 }
 
-function readUsageFile(profile: AgentProfile, filePath: string, format: UsageFileConfig['format']): UsageFileSignal | undefined {
+function parseUsageFileContent(
+  profile: AgentProfile,
+  filePath: string,
+  format: UsageFileConfig['format'],
+  content: string,
+  modifiedAt: number
+): UsageFileSignal | undefined {
   try {
-    if (!fs.existsSync(filePath)) {
-      return undefined;
-    }
-
-    const stat = fs.statSync(filePath);
-
-    if (!stat.isFile()) {
-      return undefined;
-    }
-
-    const content = fs.readFileSync(filePath, 'utf8');
-
     if (profile.id === 'codex' && isCodexSessionFile(filePath)) {
-      return parseCodexSessionUsage(profile, filePath, content, stat.mtimeMs);
+      return parseCodexSessionUsage(profile, filePath, content, modifiedAt);
     }
 
     const detectedFormat = format === 'auto' || !format ? detectUsageFileFormat(filePath, content) : format;
-    const parsed = detectedFormat === 'json'
-      ? parseJsonUsage(profile, filePath, content, stat.mtimeMs)
+    return detectedFormat === 'json'
+      ? parseJsonUsage(profile, filePath, content, modifiedAt)
       : detectedFormat === 'jsonl'
-        ? parseJsonlUsage(profile, filePath, content, stat.mtimeMs)
-        : parseTextUsage(profile, filePath, content, stat.mtimeMs);
-
-    return parsed;
+        ? parseJsonlUsage(profile, filePath, content, modifiedAt)
+        : parseTextUsage(profile, filePath, content, modifiedAt);
   } catch {
     return undefined;
   }
@@ -1979,7 +2733,8 @@ function detectUsageFileFormat(filePath: string, content: string): 'json' | 'jso
 }
 
 function isCodexSessionFile(filePath: string): boolean {
-  return filePath.includes(`${path.sep}.codex${path.sep}sessions${path.sep}`)
+  // Configured paths may use either slash style on Windows.
+  return filePath.replace(/\\/g, '/').includes('/.codex/sessions/')
     && path.basename(filePath).startsWith('rollout-')
     && filePath.endsWith('.jsonl');
 }
@@ -1988,11 +2743,13 @@ function parseCodexSessionUsage(profile: AgentProfile, filePath: string, content
   let latestTotal: Pick<MessageRecord, 'promptTokens' | 'responseTokens' | 'totalTokens'> | undefined;
   let latestContextWindow = 0;
   let latestContextTokens = 0;
+  let latestContextAt = 0;
   let latestRateLimits: RateLimitSnapshot[] = [];
   let pendingUserMessage = '';
   let pendingEncryptedThinking = false;
   let pendingThinking: string[] = [];
   let pendingAgentResponses: string[] = [];
+  let sessionCwd: string | undefined;
   const messages: MessageRecord[] = [];
 
   content
@@ -2010,6 +2767,11 @@ function parseCodexSessionUsage(profile: AgentProfile, filePath: string, content
 
       const record = row as { timestamp?: string; type?: string; payload?: Record<string, unknown> };
       const payload = record.payload;
+
+      if (record.type === 'session_meta' && !sessionCwd && typeof payload?.cwd === 'string') {
+        sessionCwd = payload.cwd;
+        return;
+      }
 
       const userMessage = codexUserMessageFromRecord(record);
 
@@ -2058,7 +2820,10 @@ function parseCodexSessionUsage(profile: AgentProfile, filePath: string, content
       }
 
       const last = tokenUsageFromCodexObject(lastUsage);
-      latestContextTokens = last.totalTokens || latestContextTokens;
+      if (last.totalTokens > 0) {
+        latestContextTokens = last.totalTokens;
+        latestContextAt = Number.isFinite(createdAt) ? createdAt : modifiedAt + index;
+      }
 
       if (last.totalTokens > 0) {
         messages.push(usageFileMessage(
@@ -2099,7 +2864,10 @@ function parseCodexSessionUsage(profile: AgentProfile, filePath: string, content
     readAt: Date.now(),
     contextWindow: latestContextWindow || undefined,
     contextTokens: latestContextTokens || undefined,
-    rateLimits: latestRateLimits
+    contextObservedAt: latestContextTokens ? latestContextAt || modifiedAt : undefined,
+    rateLimits: latestRateLimits,
+    activity: codexActivityFromText(content),
+    cwd: sessionCwd
   };
 }
 
@@ -2292,8 +3060,15 @@ function extractUsageRows(data: unknown): unknown[] {
       return;
     }
 
+    // A usage object already summarises its nested counters; descending into it
+    // would count the same tokens again. Wrappers that only look like usage
+    // (keys such as total_token_usage) carry no numbers of their own, so keep looking inside.
     if (objectLooksLikeUsage(value)) {
-      rows.push(value);
+      const usage = usageNumbersFromObject(value);
+      if (usage.totalTokens > 0 || usage.creditsUsed > 0) {
+        rows.push(value);
+        return;
+      }
     }
 
     for (const child of Object.values(value as Record<string, unknown>)) {
@@ -2534,7 +3309,7 @@ function usageFileMessage(
   agentResponse?: string
 ): MessageRecord {
   return {
-    id: `usage-file:${agentId}:${createdAt}:${note}`,
+    id: `usage-file:${agentId}:${createdAt}:${++messageSequence}`,
     agentId,
     promptTokens,
     responseTokens,
@@ -2809,9 +3584,16 @@ function renderDashboard(snapshots: AgentSnapshot[], trustLayerHtml: string): st
   const nonce = createNonce();
   const logoUri = dashboard?.webview.asWebviewUri(vscode.Uri.joinPath(extensionContext.extensionUri, 'media', 'icon.png')).toString() || '';
   const activeSnapshots = snapshots.filter((agent) => agent.isActive);
-  const totalUsed = activeSnapshots.reduce((sum, agent) => sum + agent.contextPressureTokens, 0);
-  const totalRemaining = activeSnapshots.reduce((sum, agent) => sum + agent.remainingTokens, 0);
+  const peakAgent = activeSnapshots.length > 0 ? peakContextAgent(activeSnapshots) : undefined;
+  const totalUsed = peakAgent?.contextPressureTokens || 0;
+  const totalRemaining = peakAgent?.remainingTokens || 0;
   const totalCredits = activeSnapshots.reduce((sum, agent) => sum + agent.creditsUsed, 0);
+  const totalContextPercent = peakAgent?.contextUsedPercent || 0;
+  const totalContextClass = totalContextPercent >= 85 ? 'hot' : totalContextPercent >= 65 ? 'warn' : '';
+  // Agents with nothing observed get a one-line standby row instead of a full card.
+  const isStandby = (agent: AgentSnapshot): boolean => !agent.isActive && agent.contextPressureTokens === 0 && agent.usedTokens === 0;
+  const engagedSnapshots = snapshots.filter((agent) => !isStandby(agent));
+  const standbySnapshots = snapshots.filter(isStandby);
   const updatedAt = new Date().toLocaleString();
   const messageDetails = getDashboardMessageDetails(snapshots);
   const policy = getPolicy(extensionContext);
@@ -2826,961 +3608,98 @@ function renderDashboard(snapshots: AgentSnapshot[], trustLayerHtml: string): st
     urgentItems,
     workspaceNames
   );
-  const usedTokensHelp = `Sum of current context pressure for active agents. For Codex this comes from the newest token_count.last_token_usage event in ~/.codex/sessions, not the lifetime cumulative session total.`;
-  const remainingTokensHelp = `Sum of context window tokens left for active agents: context window minus current context pressure. This is separate from rate limits and provider quota.`;
+  const usedTokensHelp = `Current context pressure of the active agent closest to its limit (agents share the open-editor estimate, so they are not summed). For Codex this comes from the newest token_count.last_token_usage event in ~/.codex/sessions, not the lifetime cumulative session total.`;
+  const remainingTokensHelp = `Context window tokens left for that agent: context window minus current context pressure. This is separate from rate limits and provider quota.`;
   const activeAgentsHelp = `Agents shown as active because this IDE detected a matching extension, terminal/manual session, provider status API row, usage log, or workspace estimate.`;
   const creditsUsedHelp = `Credits reported by accessible provider metadata when available. Antigravity prompt/flow credits are exact from the local status API; Codex/OpenAI credits are only shown when exposed or configured, otherwise token-only accounting is used.`;
 
+  const themeOverride = dashboardThemeOverride();
   return `<!doctype html>
-<html lang="en">
+<html lang="en"${themeOverride ? ` data-theme="${themeOverride}"` : ''}>
 <head>
   <meta charset="UTF-8">
   <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src ${dashboard?.webview.cspSource || 'vscode-resource:'} data:; style-src 'unsafe-inline'; script-src 'nonce-${nonce}';">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Agent Inspector</title>
-  <style>
-    :root {
-      color-scheme: dark;
-      --bg: #0e1016;
-      --panel: #171a22;
-      --panel-2: #1f2430;
-      --text: #f2f4f8;
-      --muted: #a7afbf;
-      --soft: #d6dbea;
-      --line: #2d3340;
-      --green: #55c48b;
-      --yellow: #e4b64b;
-      --red: #ee6b6e;
-    }
-
-    * {
-      box-sizing: border-box;
-    }
-
-    body {
-      margin: 0;
-      font-family: var(--vscode-font-family), system-ui, sans-serif;
-      background:
-        radial-gradient(circle at top left, rgba(101, 214, 173, 0.14), transparent 34rem),
-        radial-gradient(circle at top right, rgba(122, 168, 255, 0.12), transparent 32rem),
-        var(--bg);
-      color: var(--text);
-    }
-
-    main {
-      max-width: 1280px;
-      margin: 0 auto;
-      padding: 18px;
-    }
-
-    header {
-      display: flex;
-      justify-content: space-between;
-      gap: 16px;
-      align-items: center;
-      padding: 16px;
-      border: 1px solid color-mix(in srgb, var(--green), var(--line) 72%);
-      border-radius: 8px;
-      background:
-        linear-gradient(135deg, rgba(85, 196, 139, 0.12), rgba(122, 168, 255, 0.08) 45%, rgba(238, 107, 110, 0.04)),
-        color-mix(in srgb, var(--panel), transparent 4%);
-      box-shadow:
-        inset 0 1px 0 rgba(255, 255, 255, 0.06),
-        0 16px 42px rgba(0, 0, 0, 0.22);
-      overflow: hidden;
-      position: relative;
-    }
-
-    header::before {
-      content: "";
-      position: absolute;
-      inset: -80px auto auto -70px;
-      width: 180px;
-      height: 180px;
-      border-radius: 50%;
-      background: rgba(85, 196, 139, 0.18);
-      filter: blur(28px);
-      pointer-events: none;
-    }
-
-    .brand {
-      display: flex;
-      align-items: center;
-      gap: 13px;
-      min-width: 0;
-      position: relative;
-      z-index: 1;
-    }
-
-    .brand-mark {
-      width: 58px;
-      height: 58px;
-      flex: 0 0 auto;
-      display: grid;
-      place-items: center;
-      border: 1px solid color-mix(in srgb, var(--green), var(--line) 35%);
-      border-radius: 8px;
-      background:
-        linear-gradient(145deg, rgba(255, 255, 255, 0.11), rgba(255, 255, 255, 0.015)),
-        rgba(14, 16, 22, 0.58);
-      box-shadow:
-        inset 0 1px 0 rgba(255, 255, 255, 0.12),
-        0 12px 28px rgba(85, 196, 139, 0.16);
-    }
-
-    .brand-mark img {
-      width: 42px;
-      height: 42px;
-      display: block;
-      filter: drop-shadow(0 4px 10px rgba(85, 196, 139, 0.25));
-    }
-
-    .brand-copy {
-      min-width: 0;
-    }
-
-    .brand-kicker {
-      display: inline-flex;
-      align-items: center;
-      min-height: 20px;
-      padding: 0 7px;
-      margin-bottom: 6px;
-      border: 1px solid color-mix(in srgb, var(--green), var(--line) 48%);
-      border-radius: 999px;
-      color: #a8edc9;
-      background: rgba(85, 196, 139, 0.08);
-      font-size: 10px;
-      font-weight: 700;
-      text-transform: uppercase;
-      letter-spacing: 0;
-      white-space: nowrap;
-    }
-
-    .brand-title-row {
-      display: flex;
-      align-items: center;
-      gap: 8px;
-      flex-wrap: wrap;
-    }
-
-    .brand-status {
-      color: var(--muted);
-      font-size: 11px;
-      font-weight: 650;
-      border: 1px solid var(--line);
-      border-radius: 999px;
-      padding: 3px 7px;
-      background: rgba(255, 255, 255, 0.035);
-    }
-
-    header .subtle {
-      max-width: 680px;
-      color: color-mix(in srgb, var(--soft), var(--muted) 28%);
-    }
-
-    header .actions {
-      position: relative;
-      z-index: 1;
-    }
-
-    header .badge {
-      border-color: color-mix(in srgb, var(--green), var(--line) 35%);
-      box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06);
-    }
-    }
-
-    .actions {
-      display: flex;
-      flex-wrap: nowrap;
-      justify-content: flex-end;
-      gap: 8px;
-      max-width: 100%;
-      overflow-x: auto;
-      overflow-y: hidden;
-      padding-bottom: 2px;
-      scrollbar-gutter: stable;
-    }
-
-    button {
-      appearance: none;
-      flex: 0 0 auto;
-      border: 1px solid color-mix(in srgb, var(--accent, #65d6ad), var(--line) 42%);
-      border-radius: 8px;
-      background: color-mix(in srgb, var(--accent, #65d6ad), #171a22 80%);
-      color: var(--text);
-      cursor: pointer;
-      font: inherit;
-      font-size: 12px;
-      min-height: 28px;
-      padding: 0 10px;
-    }
-
-    button:hover {
-      background: color-mix(in srgb, var(--accent, #65d6ad), #242a36 68%);
-    }
-
-    h1 {
-      margin: 0 0 8px;
-      font-size: 24px;
-      font-weight: 720;
-      letter-spacing: 0;
-    }
-
-    .subtle {
-      color: var(--muted);
-      font-size: 12px;
-      line-height: 1.35;
-    }
-
-    .summary {
-      display: grid;
-      grid-template-columns: repeat(4, minmax(0, 1fr));
-      gap: 8px;
-      margin: 14px 0;
-    }
-
-    .tabs {
-      display: flex;
-      flex-wrap: nowrap;
-      gap: 8px;
-      margin: 0 0 12px;
-      overflow-x: auto;
-      overflow-y: hidden;
-      padding-bottom: 2px;
-      scrollbar-gutter: stable;
-    }
-
-    .tab-button[aria-selected="true"] {
-      background: color-mix(in srgb, var(--accent, #65d6ad), #2a3342 52%);
-      border-color: var(--accent, #65d6ad);
-    }
-
-    .tab-panel {
-      display: none;
-    }
-
-    .tab-panel.active {
-      display: block;
-    }
-
-    .metric,
-    .agent {
-      background: var(--panel);
-      border: 1px solid var(--line);
-      border-radius: 8px;
-    }
-
-    .metric {
-      padding: 10px 12px;
-      position: relative;
-      overflow: hidden;
-      cursor: help;
-    }
-
-    .metric::before {
-      content: "";
-      position: absolute;
-      inset: 0;
-      border-top: 3px solid var(--metric-accent, #65d6ad);
-      opacity: 0.9;
-    }
-
-    .metric-label {
-      color: var(--muted);
-      font-size: 10px;
-      text-transform: uppercase;
-    }
-
-    .metric-value {
-      margin-top: 6px;
-      font-size: 18px;
-      font-weight: 700;
-    }
-
-    .agents {
-      display: grid;
-      grid-template-columns: repeat(3, minmax(0, 1fr));
-      gap: 10px;
-      align-items: start;
-    }
-
-    .privacy-panel {
-      display: grid;
-      gap: 10px;
-    }
-
-    .agent {
-      overflow: hidden;
-      border-color: color-mix(in srgb, var(--accent), var(--line) 64%);
-      box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.04);
-      display: flex;
-      flex-direction: column;
-      max-height: min(560px, calc(100vh - 150px));
-      min-width: 0;
-    }
-
-    .agent-head {
-      display: grid;
-      grid-template-columns: minmax(0, 1fr) minmax(118px, auto);
-      gap: 10px;
-      padding: 10px 12px;
-      background:
-        linear-gradient(135deg, color-mix(in srgb, var(--accent), transparent 82%), transparent),
-        var(--panel-2);
-      flex: 0 0 auto;
-      min-width: 0;
-    }
-
-    .agent-body {
-      overflow-y: auto;
-      overflow-x: hidden;
-      min-height: 0;
-      scrollbar-gutter: stable;
-    }
-
-    .agent-name {
-      font-size: 15px;
-      font-weight: 700;
-      margin-bottom: 5px;
-      overflow-wrap: anywhere;
-    }
-
-    .badge {
-      display: inline-flex;
-      align-items: center;
-      height: 24px;
-      padding: 0 7px;
-      border-radius: 999px;
-      background: color-mix(in srgb, var(--accent, #65d6ad), #273140 72%);
-      color: var(--soft);
-      font-size: 10px;
-      text-transform: uppercase;
-      white-space: nowrap;
-    }
-
-    .agent-title {
-      display: flex;
-      align-items: center;
-      flex-wrap: wrap;
-      gap: 6px;
-      margin-bottom: 5px;
-    }
-
-    .usage {
-      text-align: right;
-      min-width: 118px;
-      overflow-wrap: anywhere;
-    }
-
-    .usage strong {
-      display: block;
-      font-size: 14px;
-    }
-
-    .bar {
-      height: 7px;
-      background: #2c3038;
-      overflow: hidden;
-    }
-
-    .bar-fill {
-      height: 100%;
-      background: var(--accent);
-      width: var(--value);
-      min-width: 2px;
-    }
-
-    .bar-fill.warn {
-      background: var(--yellow);
-    }
-
-    .bar-fill.hot {
-      background: var(--red);
-    }
-
-    table {
-      width: 100%;
-      border-collapse: collapse;
-      table-layout: fixed;
-    }
-
-    .explain {
-      padding: 9px 12px;
-      border-top: 1px solid var(--line);
-      color: var(--soft);
-      font-size: 12px;
-      line-height: 1.35;
-      background: rgba(255, 255, 255, 0.02);
-      overflow-wrap: anywhere;
-    }
-
-    .module {
-      border-top: 1px solid var(--line);
-      background: rgba(255, 255, 255, 0.012);
-    }
-
-    .module > summary {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 10px;
-      min-height: 34px;
-      padding: 8px 12px;
-      cursor: pointer;
-      color: var(--soft);
-      font-size: 11px;
-      font-weight: 700;
-      text-transform: uppercase;
-      list-style: none;
-      overflow-wrap: anywhere;
-    }
-
-    .module > summary::-webkit-details-marker {
-      display: none;
-    }
-
-    .module > summary::after {
-      content: "+";
-      display: inline-grid;
-      place-items: center;
-      width: 18px;
-      height: 18px;
-      border: 1px solid var(--line);
-      border-radius: 999px;
-      color: var(--muted);
-      flex: 0 0 auto;
-    }
-
-    .module[open] > summary::after {
-      content: "-";
-    }
-
-    .module > summary:hover {
-      background: rgba(255, 255, 255, 0.035);
-    }
-
-    .local-verdict {
-      border: 1px solid var(--line);
-      border-radius: 8px;
-      margin: 0 0 12px;
-      padding: 0;
-      background: rgba(255, 255, 255, 0.025);
-      overflow: hidden;
-    }
-
-    .local-verdict > summary {
-      border-top: 0;
-      background: rgba(255, 255, 255, 0.03);
-    }
-
-    .local-verdict-summary {
-      color: var(--muted);
-      font-size: 11px;
-      font-weight: 600;
-      text-transform: none;
-      overflow-wrap: anywhere;
-    }
-
-    .local-verdict-content {
-      padding: 12px;
-    }
-
-    .module-head {
-      display: flex;
-      align-items: flex-start;
-      justify-content: space-between;
-      gap: 12px;
-      margin-bottom: 10px;
-    }
-
-    .module-head h2 {
-      margin: 0 0 4px;
-      font-size: 15px;
-    }
-
-    .local-verdict-body {
-      color: var(--soft);
-      font-size: 12px;
-      line-height: 1.45;
-    }
-
-    .local-verdict-body h3 {
-      margin: 10px 0 4px;
-      font-size: 13px;
-    }
-
-    .local-verdict-body p {
-      margin: 6px 0;
-    }
-
-    .token-strip {
-      display: grid;
-      grid-template-columns: repeat(4, minmax(0, 1fr));
-      gap: 1px;
-      background: var(--line);
-      border-top: 1px solid var(--line);
-    }
-
-    .token-cell {
-      background: var(--panel);
-      padding: 8px 10px;
-      min-width: 0;
-    }
-
-    .token-label {
-      color: var(--muted);
-      font-size: 9px;
-      text-transform: uppercase;
-      margin-bottom: 4px;
-    }
-
-    .token-value {
-      font-size: 14px;
-      font-weight: 720;
-      color: var(--text);
-      overflow-wrap: anywhere;
-    }
-
-    .token-value.clock {
-      display: grid;
-      gap: 2px;
-      line-height: 1.2;
-    }
-
-    .token-value.clock small {
-      color: var(--muted);
-      font-size: 10px;
-      font-weight: 500;
-    }
-
-    .privacy-grid,
-    .model-list,
-    .message-list {
-      display: grid;
-      gap: 6px;
-      padding: 8px 10px;
-      border-top: 1px solid var(--line);
-      background: rgba(255, 255, 255, 0.015);
-    }
-
-    .model-list {
-      overflow-x: auto;
-      overscroll-behavior-x: contain;
-      scrollbar-gutter: stable;
-    }
-
-    .privacy-grid {
-      grid-template-columns: repeat(3, minmax(0, 1fr));
-    }
-
-    .pill {
-      border: 1px solid var(--line);
-      border-radius: 8px;
-      padding: 7px 8px;
-      background: rgba(255, 255, 255, 0.025);
-      min-width: 0;
-    }
-
-    .pill-label {
-      color: var(--muted);
-      font-size: 9px;
-      text-transform: uppercase;
-      margin-bottom: 4px;
-    }
-
-    .pill-value {
-      color: var(--soft);
-      font-size: 12px;
-      overflow-wrap: anywhere;
-      min-width: 0;
-    }
-
-    .message-row {
-      display: grid;
-      grid-template-columns: minmax(0, 1fr) minmax(0, 45%);
-      gap: 10px;
-      align-items: center;
-      border: 1px solid var(--line);
-      border-radius: 8px;
-      padding: 8px;
-      background: rgba(255, 255, 255, 0.025);
-      min-width: 0;
-    }
-
-    .model-row {
-      display: grid;
-      grid-template-columns: minmax(170px, 1.45fr) repeat(5, minmax(96px, 0.85fr));
-      gap: 8px;
-      align-items: center;
-      border: 1px solid var(--line);
-      border-radius: 8px;
-      padding: 8px;
-      background: rgba(255, 255, 255, 0.025);
-      min-width: 760px;
-    }
-
-    .model-card {
-      display: grid;
-      gap: 6px;
-      min-width: 760px;
-    }
-
-    .model-card .model-row {
-      min-width: 0;
-    }
-
-    .model-messages {
-      display: grid;
-      gap: 5px;
-      padding-left: 10px;
-      border-left: 2px solid color-mix(in srgb, var(--accent, #65d6ad), var(--line) 36%);
-    }
-
-    .access-grid {
-      display: grid;
-      grid-template-columns: minmax(180px, 0.85fr) minmax(0, 1.15fr);
-      gap: 6px;
-      padding-left: 10px;
-      border-left: 2px solid color-mix(in srgb, var(--accent, #65d6ad), var(--line) 50%);
-    }
-
-    .access-list {
-      display: grid;
-      gap: 4px;
-      max-height: 150px;
-      overflow: auto;
-    }
-
-    .access-row {
-      display: grid;
-      grid-template-columns: minmax(0, 1fr) auto;
-      gap: 8px;
-      align-items: center;
-      border: 1px solid var(--line);
-      border-radius: 8px;
-      padding: 6px 7px;
-      background: rgba(255, 255, 255, 0.02);
-      min-width: 0;
-    }
-
-    .access-row.visible {
-      border-color: color-mix(in srgb, var(--accent, #65d6ad), var(--line) 38%);
-    }
-
-    .privacy-agent {
-      border: 1px solid var(--line);
-      border-radius: 8px;
-      background: var(--panel);
-      overflow: hidden;
-    }
-
-    .privacy-head {
-      display: flex;
-      justify-content: space-between;
-      gap: 10px;
-      padding: 10px 12px;
-      background: var(--panel-2);
-      border-bottom: 1px solid var(--line);
-    }
-
-    .risk-safe {
-      border-color: color-mix(in srgb, var(--green), var(--line) 48%);
-      background: color-mix(in srgb, var(--green), transparent 90%);
-    }
-
-    .risk-sensitive {
-      border-color: color-mix(in srgb, var(--yellow), var(--line) 32%);
-      background: color-mix(in srgb, var(--yellow), transparent 88%);
-    }
-
-    .risk-danger {
-      border-color: color-mix(in srgb, var(--red), var(--line) 22%);
-      background: color-mix(in srgb, var(--red), transparent 84%);
-      box-shadow: inset 3px 0 0 var(--red);
-    }
-
-    .risk-danger .pill-label,
-    .risk-danger .pill-value {
-      color: #ffd9dc;
-    }
-
-    .risk-sensitive .pill-label,
-    .risk-sensitive .pill-value {
-      color: #ffe7ad;
-    }
-
-    .risk-tag {
-      display: inline-flex;
-      align-items: center;
-      min-height: 18px;
-      padding: 0 6px;
-      border-radius: 999px;
-      font-size: 9px;
-      font-weight: 700;
-      text-transform: uppercase;
-      margin-right: 6px;
-      border: 1px solid currentColor;
-    }
-
-    .risk-tag.danger {
-      color: #ffb5bb;
-    }
-
-    .risk-tag.sensitive {
-      color: #ffe19a;
-    }
-
-    .risk-tag.safe {
-      color: #a8edc9;
-    }
-
-    .definition {
-      display: block;
-      margin-top: 4px;
-      color: var(--muted);
-      font-size: 11px;
-      line-height: 1.35;
-    }
-
-    .evidence {
-      display: block;
-      margin-top: 5px;
-      font-family: var(--vscode-editor-font-family), ui-monospace, monospace;
-      font-size: 11px;
-      overflow-wrap: anywhere;
-    }
-
-    th,
-    td {
-      padding: 8px 10px;
-      border-top: 1px solid var(--line);
-      text-align: left;
-      font-size: 12px;
-      vertical-align: top;
-      overflow-wrap: anywhere;
-      word-break: break-word;
-    }
-
-    th {
-      color: var(--muted);
-      font-weight: 600;
-    }
-
-    td:last-child,
-    th:last-child {
-      text-align: right;
-      white-space: normal;
-    }
-
-    .empty {
-      padding: 54px 20px;
-      text-align: center;
-      color: var(--muted);
-      border: 1px dashed var(--line);
-      border-radius: 8px;
-    }
-
-    .message-row.clickable {
-      cursor: pointer;
-    }
-
-    .access-row.clickable {
-      cursor: pointer;
-    }
-
-    .message-row.clickable:hover,
-    .access-row.clickable:hover {
-      border-color: color-mix(in srgb, var(--accent, #65d6ad), var(--line) 30%);
-      background: rgba(255, 255, 255, 0.045);
-    }
-
-    .modal-backdrop {
-      position: fixed;
-      inset: 0;
-      display: none;
-      place-items: center;
-      padding: 18px;
-      background: rgba(5, 7, 10, 0.72);
-      z-index: 20;
-    }
-
-    .modal-backdrop.open {
-      display: grid;
-    }
-
-    .modal {
-      width: min(760px, 100%);
-      max-height: min(720px, calc(100vh - 36px));
-      display: flex;
-      flex-direction: column;
-      border: 1px solid var(--line);
-      border-radius: 8px;
-      background: var(--panel);
-      box-shadow: 0 18px 50px rgba(0, 0, 0, 0.38);
-      overflow: hidden;
-    }
-
-    .modal-head {
-      display: flex;
-      align-items: flex-start;
-      justify-content: space-between;
-      gap: 12px;
-      padding: 12px 14px;
-      background: var(--panel-2);
-      border-bottom: 1px solid var(--line);
-    }
-
-    .modal-title {
-      font-size: 15px;
-      font-weight: 700;
-      overflow-wrap: anywhere;
-    }
-
-    .modal-body {
-      padding: 12px 14px;
-      overflow: auto;
-      display: grid;
-      gap: 10px;
-    }
-
-    .modal-content {
-      margin: 0;
-      padding: 12px;
-      border: 1px solid var(--line);
-      border-radius: 8px;
-      background: rgba(255, 255, 255, 0.025);
-      color: var(--soft);
-      font-family: var(--vscode-editor-font-family), ui-monospace, monospace;
-      font-size: 12px;
-      line-height: 1.45;
-      white-space: pre-wrap;
-      overflow-wrap: anywhere;
-    }
-
-    @media (max-width: 720px) {
-      main {
-        padding: 18px;
-      }
-
-      .agent {
-        max-height: min(720px, calc(100vh - 150px));
-      }
-
-      header,
-      .agent-head {
-        grid-template-columns: 1fr;
-        display: grid;
-      }
-
-      .brand {
-        align-items: flex-start;
-      }
-
-      .brand-mark {
-        width: 50px;
-        height: 50px;
-      }
-
-      .brand-mark img {
-        width: 36px;
-        height: 36px;
-      }
-
-      .actions {
-        justify-content: flex-start;
-      }
-
-      .summary {
-        grid-template-columns: 1fr;
-      }
-
-      .agents {
-        grid-template-columns: 1fr;
-      }
-
-      .usage {
-        text-align: left;
-        min-width: 0;
-      }
-
-      .token-strip {
-        grid-template-columns: 1fr;
-      }
-
-      .privacy-grid,
-      .message-row {
-        grid-template-columns: 1fr;
-      }
-
-      .model-card,
-      .model-row {
-        min-width: 640px;
-      }
-    }
+  <style>${DASHBOARD_CSS}
   </style>
 </head>
 <body>
   <main>
+    <div class="statusline" role="status" aria-label="Session posture">
+      <span class="sl-item ${activeSnapshots.length > 0 ? 'sl-live' : 'sl-idle'}">${activeSnapshots.length > 0 ? 'live' : 'idle'}</span>
+      <span class="sl-item"><span class="sl-key">ws</span> ${escapeHtml(workspaceNames)}</span>
+      <span class="sl-item ${isWorkspaceTrusted() ? 'sl-ok' : 'sl-warn'}"><span class="sl-key">trust</span> ${isWorkspaceTrusted() ? 'trusted' : 'restricted'}</span>
+      <span class="sl-item ${policy.privacyMode ? 'sl-ok' : 'sl-bad'}"><span class="sl-key">privacy</span> ${policy.privacyMode ? 'on' : 'off'}</span>
+      <span class="sl-item ${urgentItems.length === 0 ? 'sl-ok' : 'sl-bad'}"><span class="sl-key">exposures</span> ${urgentItems.length}</span>
+      <span class="sl-item"><span class="sl-key">llm</span> ${escapeHtml(policy.localLlm.model || 'none')}</span>
+      <span class="sl-item sl-time"><span class="sl-key">updated</span> ${escapeHtml(updatedAt)}</span>
+    </div>
+
     <header>
       <div class="brand">
         ${logoUri ? `<div class="brand-mark" aria-hidden="true"><img src="${escapeHtml(logoUri)}" alt=""></div>` : ''}
         <div class="brand-copy">
-        <div class="brand-kicker">Local security analytics</div>
-        <div class="brand-title-row">
+          <div class="brand-kicker">agent recon // local</div>
           <h1>Agent Inspector</h1>
-          <span class="brand-status">${activeSnapshots.length} active</span>
-        </div>
-        <div class="subtle">Token usage for agents detected in this IDE. Updated ${escapeHtml(updatedAt)}.</div>
         </div>
       </div>
       <div class="actions">
-        <button type="button" style="--accent: #65d6ad" data-command="refresh">Refresh</button>
-        <button type="button" style="--accent: #0f766e" data-command="agentInspector.analyzeLocalVerdict"${localVerdictAnalyzing ? ' disabled' : ''}>${localVerdictAnalyzing ? 'Analyzing...' : 'Analyse Local Verdict'}</button>
-        <button type="button" style="--accent: #7aa8ff" data-command="recordMessage">Record message</button>
-        <button type="button" style="--accent: #ff9f6e" data-command="resetUsage">Reset</button>
-        <div class="badge" style="--accent: #65d6ad">${activeSnapshots.length} active / ${snapshots.length} shown</div>
+        <button type="button" class="primary" data-command="refresh">Refresh</button>
+        <button type="button" data-command="agentInspector.analyzeLocalVerdict"${localVerdictAnalyzing || !policy.localLlm.model ? ' disabled' : ''}${policy.localLlm.model ? '' : ' title="Configure a local model first (Agent Inspector: Configure Local LLM)"'}>${localVerdictAnalyzing ? 'Analyzing...' : 'Analyse verdict'}</button>
+        <button type="button" data-command="recordMessage">Record</button>
+        <button type="button" data-command="resetUsage">Reset</button>
+        <button type="button" id="theme-toggle" aria-pressed="false">Light mode</button>
       </div>
     </header>
+    ${isWorkspaceTrusted() ? '' : '<div class="notice">Restricted Mode: workspace scans, usage-log reading, and local process probing are paused until you trust this workspace.</div>'}
 
-    <section class="summary">
-      <div class="metric" style="--metric-accent: #65d6ad" title="${escapeHtml(usedTokensHelp)}" aria-label="${escapeHtml(usedTokensHelp)}">
-        <div class="metric-label">Used tokens</div>
-        <div class="metric-value">${formatTokenCount(totalUsed)}</div>
+    <section class="kpis">
+      <div class="kpi kpi-context" title="${escapeHtml(`${usedTokensHelp} ${remainingTokensHelp}`)}">
+        <div class="kpi-label">Peak context${peakAgent ? ` · ${escapeHtml(peakAgent.name)}` : ''}</div>
+        <div class="kpi-row">
+          <div class="kpi-value">${totalContextPercent}%</div>
+          <div class="kpi-meter">
+            <div class="bar"><div class="bar-fill ${totalContextClass}" style="--value: ${totalContextPercent}%"></div></div>
+            <div class="meter-caption"><span><b>${formatTokenCount(totalUsed)}</b> in use</span><span><b>${formatTokenCount(totalRemaining)}</b> left</span></div>
+          </div>
+        </div>
       </div>
-      <div class="metric" style="--metric-accent: #7aa8ff" title="${escapeHtml(remainingTokensHelp)}" aria-label="${escapeHtml(remainingTokensHelp)}">
-        <div class="metric-label">Remaining tokens</div>
-        <div class="metric-value">${formatTokenCount(totalRemaining)}</div>
+      <div class="kpi" title="${escapeHtml(activeAgentsHelp)}">
+        <div class="kpi-label">Active agents</div>
+        <div class="kpi-value">${activeSnapshots.length}<span class="kpi-of">/${snapshots.length}</span></div>
       </div>
-      <div class="metric" style="--metric-accent: #ff9f6e" title="${escapeHtml(activeAgentsHelp)}" aria-label="${escapeHtml(activeAgentsHelp)}">
-        <div class="metric-label">Active agents</div>
-        <div class="metric-value">${activeSnapshots.length}</div>
-      </div>
-      <div class="metric" style="--metric-accent: #c084fc" title="${escapeHtml(creditsUsedHelp)}" aria-label="${escapeHtml(creditsUsedHelp)}">
-        <div class="metric-label">Credits used</div>
-        <div class="metric-value">${formatCreditCount(totalCredits)}</div>
+      <div class="kpi" title="${escapeHtml(creditsUsedHelp)}">
+        <div class="kpi-label">Credits used</div>
+        <div class="kpi-value">${formatCreditCount(totalCredits)}</div>
       </div>
     </section>
 
     <nav class="tabs" aria-label="Dashboard views">
-      <button type="button" class="tab-button" style="--accent: #65d6ad" data-tab="usage" aria-selected="true">Usage</button>
-      <button type="button" class="tab-button" style="--accent: #7aa8ff" data-tab="privacy" aria-selected="false">Privacy telemetry</button>
-      <button type="button" class="tab-button" style="--accent: #0f766e" data-tab="trust" aria-selected="false">Trust Layer</button>
+      <button type="button" class="tab-button" data-tab="usage" aria-selected="true">Usage</button>
+      <button type="button" class="tab-button" data-tab="privacy" aria-selected="false">Privacy telemetry</button>
+      <button type="button" class="tab-button" data-tab="trust" aria-selected="false">Trust Layer</button>
     </nav>
 
+    ${localVerdictPanel}
+
     <section class="tab-panel active" data-tab-panel="usage">
-      ${localVerdictPanel}
+      ${snapshots.length === 0 ? '<div class="empty">No matching agent extensions, terminals, manual sessions, or usage logs detected in this IDE.</div>' : `
       <div class="agents">
-        ${snapshots.length === 0 ? '<div class="empty">No matching agent extensions, terminals, manual sessions, or usage logs detected in this IDE.</div>' : snapshots.map(renderAgent).join('')}
+        ${engagedSnapshots.map(renderAgent).join('')}
       </div>
+      ${standbySnapshots.length > 0 ? `
+      <div class="section-label">standby <span class="section-count">${standbySnapshots.length}</span> <span class="section-note">no usage observed yet</span></div>
+      <div class="standby">
+        ${standbySnapshots.map(renderStandbyAgent).join('')}
+      </div>` : ''}`}
     </section>
 
     <section class="tab-panel" data-tab-panel="privacy">
-      ${localVerdictPanel}
       ${renderPrivacyTelemetry(snapshots)}
     </section>
 
     <section class="tab-panel" data-tab-panel="trust">
-      ${localVerdictPanel}
       ${trustLayerHtml}
     </section>
   </main>
@@ -3829,6 +3748,38 @@ function renderDashboard(snapshots: AgentSnapshot[], trustLayerHtml: string): st
         });
       });
     });
+    // Light/Dark switch. Choosing the same look as VS Code clears the override, so the
+    // dashboard goes back to following the editor theme.
+    const themeButton = document.getElementById('theme-toggle');
+    const editorIsLight = () => document.body.classList.contains('vscode-light') || document.body.classList.contains('vscode-high-contrast-light');
+    const dashboardIsLight = () => {
+      const chosen = document.documentElement.getAttribute('data-theme');
+      return chosen ? chosen === 'light' : editorIsLight();
+    };
+    const labelThemeButton = () => {
+      if (!themeButton) {
+        return;
+      }
+      const light = dashboardIsLight();
+      themeButton.textContent = light ? 'Dark mode' : 'Light mode';
+      themeButton.title = (light ? 'Switch the dashboard to dark mode' : 'Switch the dashboard to light mode')
+        + (document.documentElement.hasAttribute('data-theme') ? ' (currently your choice, not the VS Code theme)' : ' (currently following the VS Code theme)');
+    };
+    if (themeButton) {
+      themeButton.addEventListener('click', () => {
+        const next = dashboardIsLight() ? 'dark' : 'light';
+        const followsEditor = (next === 'light') === editorIsLight();
+        if (followsEditor) {
+          document.documentElement.removeAttribute('data-theme');
+        } else {
+          document.documentElement.setAttribute('data-theme', next);
+        }
+        vscode.postMessage({ command: 'setTheme', theme: followsEditor ? 'auto' : next });
+        labelThemeButton();
+      });
+      labelThemeButton();
+      new MutationObserver(labelThemeButton).observe(document.body, { attributes: true, attributeFilter: ['class'] });
+    }
     const activateTab = (tabName) => {
       document.querySelectorAll('[data-tab]').forEach((button) => {
         button.setAttribute('aria-selected', String(button.getAttribute('data-tab') === tabName));
@@ -3953,12 +3904,34 @@ function renderDashboard(snapshots: AgentSnapshot[], trustLayerHtml: string): st
 </html>`;
 }
 
+function renderStandbyAgent(agent: AgentSnapshot): string {
+  return `
+    <details class="standby-agent">
+      <summary>
+        <span class="standby-name">${escapeHtml(agent.name)}</span>
+        <span class="badge state-${agent.source === 'editor' ? 'estimated' : 'idle'}">${agent.source === 'editor' ? 'estimated' : 'idle'}</span>
+        <span class="standby-window">${formatTokenCount(agent.contextWindow)} window</span>
+      </summary>
+      <div class="standby-body">
+        <div class="explain">${escapeHtml(agent.modelHint)} · ${escapeHtml(agent.explanation)}</div>
+        ${renderDiagnostics(agent.diagnostics)}
+      </div>
+    </details>
+  `;
+}
+
 function renderAgent(agent: AgentSnapshot): string {
+  // Status comes with a word, never colour alone: ok below 65%, high from 65%, critical from 85%.
   const fillClass = agent.contextUsedPercent >= 85 ? 'hot' : agent.contextUsedPercent >= 65 ? 'warn' : '';
+  const hasContext = agent.contextPressureTokens > 0;
+  const contextStatus = !hasContext ? 'no data' : fillClass === 'hot' ? 'critical' : fillClass === 'warn' ? 'high' : 'ok';
+  const hasLimitData = agent.rateLimitUsedPercent !== undefined || Boolean(agent.rateLimitResetAt)
+    || agent.quotaUsedPercentage !== undefined || agent.quotaRemainingPercentage !== undefined;
   const statusLabel = agent.source === 'editor' ? 'estimated' : agent.isActive ? 'active' : 'idle';
   const presenceLabel = agent.isInstalled ? 'installed' : 'not detected';
-  const quotaUsedLabel = agent.quotaUsedPercentage !== undefined ? `${Math.round(agent.quotaUsedPercentage)}%` : 'Not exposed';
-  const quotaLeftLabel = agent.quotaRemainingPercentage !== undefined ? `${Math.round(agent.quotaRemainingPercentage)}%` : 'Not exposed';
+  const notExposed = '<span class="na" title="Not exposed by this provider">—</span>';
+  const quotaUsedLabel = agent.quotaUsedPercentage !== undefined ? `${Math.round(agent.quotaUsedPercentage)}%` : notExposed;
+  const quotaLeftLabel = agent.quotaRemainingPercentage !== undefined ? `${Math.round(agent.quotaRemainingPercentage)}%` : notExposed;
   const rows = agent.details.map((detail) => `
     <tr>
       <td>${escapeHtml(detail.label)}</td>
@@ -3966,85 +3939,87 @@ function renderAgent(agent: AgentSnapshot): string {
       <td>${formatTokenCount(detail.tokens)}</td>
     </tr>
   `).join('');
+  const meterTitle = `${agent.contextUsedPercent}% of the context window in use (${contextStatus}). Marks at 65% (high) and 85% (critical).`;
 
   return `
-    <article class="agent" style="--accent: ${agent.accent}">
+    <article class="agent${agent.isActive ? '' : ' is-idle'}">
       <div class="agent-head">
         <div>
           <div class="agent-title">
             <div class="agent-name">${escapeHtml(agent.name)}</div>
-            <div class="badge">${statusLabel}</div>
-            <div class="badge">${presenceLabel}</div>
+            <div class="badge state-${statusLabel}">${statusLabel}</div>
+            ${agent.isInstalled ? `<div class="badge">${presenceLabel}</div>` : ''}
           </div>
-          <div class="subtle">${escapeHtml(agent.modelHint)} · ${escapeHtml(agent.source)} signal · refreshed ${escapeHtml(agent.lastUpdated)}</div>
+          <div class="subtle">${escapeHtml(agent.modelHint)} · ${escapeHtml(agent.source)} signal · ${escapeHtml(agent.lastUpdated)}</div>
         </div>
-        <div class="usage">
-          <strong>${agent.contextUsedPercent}% context used</strong>
-          <span class="subtle">${formatTokenCount(agent.remainingTokens)} left of ${formatTokenCount(agent.contextWindow)}</span>
+        <div class="usage" title="${escapeHtml(meterTitle)}">
+          <strong>${agent.contextUsedPercent}%</strong>
+          <span class="subtle">context used</span>
         </div>
       </div>
       <div class="agent-body">
-      <div class="bar" aria-label="${agent.contextUsedPercent}% context used">
-        <div class="bar-fill ${fillClass}" style="--value: ${agent.contextUsedPercent}%"></div>
-      </div>
-      <div class="token-strip">
-        <div class="token-cell">
-          <div class="token-label">Context used</div>
-          <div class="token-value">${agent.contextUsedPercent}%</div>
+      ${renderLiveStatus(agent)}
+      <div class="meter" title="${escapeHtml(meterTitle)}">
+        <div class="meter-head">
+          <span class="meter-label">context window</span>
+          <span class="status-word ${hasContext ? fillClass : 'none'}">${contextStatus}</span>
         </div>
-        <div class="token-cell">
-          <div class="token-label">Context pressure</div>
-          <div class="token-value">${formatTokenCount(agent.contextPressureTokens)}</div>
-        </div>
-        <div class="token-cell">
-          <div class="token-label">Context left</div>
-          <div class="token-value">${formatTokenCount(agent.remainingTokens)}</div>
-        </div>
-        <div class="token-cell">
-          <div class="token-label">Context window</div>
-          <div class="token-value">${formatTokenCount(agent.contextWindow)}</div>
+        <div class="bar-wrap"><div class="bar" role="meter" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${agent.contextUsedPercent}" aria-label="${agent.contextUsedPercent}% context used, ${contextStatus}">
+          ${hasContext ? `<div class="bar-fill ${fillClass}" style="--value: ${Math.min(100, agent.contextUsedPercent)}%"></div>` : ''}
+        </div></div>
+        <div class="meter-caption">
+          <span><b>${formatTokenCount(agent.contextPressureTokens)}</b> in context</span>
+          <span><b>${formatTokenCount(agent.remainingTokens)}</b> left</span>
+          <span><b>${formatTokenCount(agent.contextWindow)}</b> window</span>
         </div>
       </div>
-      <div class="token-strip">
-        <div class="token-cell">
-          <div class="token-label">Total consumed</div>
-          <div class="token-value">${formatTokenCount(agent.usedTokens)}</div>
-        </div>
-        <div class="token-cell">
-          <div class="token-label">Context estimate</div>
-          <div class="token-value">${formatTokenCount(agent.observedTokens)}</div>
-        </div>
-        <div class="token-cell">
-          <div class="token-label">Message tokens</div>
-          <div class="token-value">${formatTokenCount(agent.messageTokens)}</div>
-        </div>
-        <div class="token-cell">
-          <div class="token-label">Credits used</div>
-          <div class="token-value">${formatCreditCount(agent.creditsUsed)}</div>
-        </div>
-      </div>
-      <div class="token-strip">
-        <div class="token-cell">
-          <div class="token-label">Rate limit used</div>
-          <div class="token-value">${renderRateLimitUsed(agent)}</div>
-        </div>
-        <div class="token-cell">
-          <div class="token-label">Rate reset</div>
-          <div class="token-value clock">${renderRateLimitClock(agent)}</div>
-        </div>
-        <div class="token-cell">
-          <div class="token-label">Quota used</div>
-          <div class="token-value">${escapeHtml(quotaUsedLabel)}</div>
-        </div>
-        <div class="token-cell">
-          <div class="token-label">Quota left</div>
-          <div class="token-value">${escapeHtml(quotaLeftLabel)}</div>
+      <div class="stat-group">
+        <div class="stat-group-label">Tokens used</div>
+        <div class="token-strip">
+          <div class="token-cell" title="All tokens recorded for this agent: usage-log totals plus recorded messages. For Claude Code this includes cache reads, which are re-sent on every call.">
+            <div class="token-label">Total</div>
+            <div class="token-value">${formatTokenCount(agent.usedTokens)}</div>
+          </div>
+          <div class="token-cell" title="Tokens in the individual messages listed under Messages.">
+            <div class="token-label">In listed messages</div>
+            <div class="token-value">${formatTokenCount(agent.messageTokens)}</div>
+          </div>
+          <div class="token-cell" title="Credits reported by the provider. Shown as 0 when the provider does not report credits.">
+            <div class="token-label">Credits</div>
+            <div class="token-value">${formatCreditCount(agent.creditsUsed)}</div>
+          </div>
         </div>
       </div>
+      ${agent.analytics ? renderUsageAnalytics(agent.analytics) : ''}
+      <div class="stat-group">
+        <div class="stat-group-label">Rate limits and quota</div>
+        ${hasLimitData ? `<div class="token-strip">
+          <div class="token-cell">
+            <div class="token-label">Rate limit used</div>
+            <div class="token-value clock">${renderRateLimitUsed(agent)}</div>
+          </div>
+          <div class="token-cell">
+            <div class="token-label">Rate reset</div>
+            <div class="token-value clock">${renderRateLimitClock(agent)}</div>
+          </div>
+          <div class="token-cell">
+            <div class="token-label">Quota used</div>
+            <div class="token-value">${quotaUsedLabel}</div>
+          </div>
+          <div class="token-cell">
+            <div class="token-label">Quota left</div>
+            <div class="token-value">${quotaLeftLabel}</div>
+          </div>
+        </div>` : '<div class="stat-group-empty">No rate-limit or quota data exposed by this provider.</div>'}
+      </div>
+      <div class="agent-modules">
       ${renderModule('Agent notes', `
         <div class="explain">${escapeHtml(agent.explanation)}</div>
         <div class="explain">${agent.isInstalled ? `Detected extension host presence: ${escapeHtml(agent.installedExtensions.join(', '))}` : 'No matching installed extension was reported by this editor extension host.'}</div>
       `)}
+      ${agent.activity ? renderActivityModule(agent.activity, agent.id === 'codex') : ''}
+      ${agent.sessions ? renderSessionsModule(agent.sessions, agent.id === 'codex') : ''}
+      ${agent.subagents ? renderSubagentsModule(agent.subagents) : ''}
       ${renderModels(agent.models, agent.access)}
       ${renderDiagnostics(agent.diagnostics)}
       ${renderPermissions(agent.permissions, agent.access)}
@@ -4063,6 +4038,7 @@ function renderAgent(agent: AgentSnapshot): string {
           </tbody>
         </table>
       `)}
+      </div>
       </div>
     </article>
   `;
@@ -4167,9 +4143,233 @@ function renderModelRecentMessages(model: ModelBreakdown): string {
   `;
 }
 
+const LIVE_STATE_LABELS: Record<string, { word: string; cls: string }> = {
+  'waiting-permission': { word: 'needs you', cls: 'hot' },
+  'waiting-input': { word: 'waiting', cls: 'warn' },
+  'running-tool': { word: 'running', cls: '' },
+  working: { word: 'working', cls: '' },
+  idle: { word: 'idle', cls: 'none' },
+  ended: { word: 'ended', cls: 'none' }
+};
+
+/** Live status line from Claude Code hooks, or an offer to enable them. */
+function renderLiveStatus(agent: AgentSnapshot): string {
+  if (agent.id !== 'claude' || !agent.isActive) {
+    return '';
+  }
+  if (!agent.liveStatusAvailable) {
+    return `<div class="live-line"><span class="subtle">Live status is off: it needs Claude Code hooks.</span> <button type="button" class="link-button" data-command="agentInspector.enableClaudeLiveStatus">Enable live status</button></div>`;
+  }
+  const status = agent.liveStatus;
+  if (!status) {
+    return '<div class="live-line"><span class="subtle">Live status is on. It appears once a Claude Code session in this workspace sends an event (new or restarted sessions).</span></div>';
+  }
+  const label = LIVE_STATE_LABELS[status.state] || { word: status.state, cls: 'none' };
+  const extras = [
+    status.permissionMode ? `mode ${status.permissionMode}` : '',
+    status.permissionRequests > 0 ? `${status.permissionRequests} permission prompt${status.permissionRequests === 1 ? '' : 's'}` : '',
+    status.permissionsDenied > 0 ? `${status.permissionsDenied} denied` : '',
+    `last event ${new Date(status.lastEventAt).toLocaleTimeString()}`
+  ].filter(Boolean).join(' · ');
+  return `<div class="live-line"><span class="status-word ${label.cls}">${escapeHtml(label.word)}</span> <span>${escapeHtml(status.detail)}</span><div class="subtle">${escapeHtml(extras)}</div></div>`;
+}
+
+function displayPath(filePath: string): string {
+  for (const folder of vscode.workspace.workspaceFolders || []) {
+    const root = folder.uri.fsPath.replace(/[\\/]+$/, '');
+    if (filePath.toLowerCase().startsWith(`${root.toLowerCase()}${path.sep}`) || filePath.toLowerCase().startsWith(`${root.toLowerCase()}/`)) {
+      return filePath.slice(root.length + 1);
+    }
+  }
+  return filePath;
+}
+
+function formatDuration(ms: number | undefined): string {
+  if (ms === undefined) {
+    return '';
+  }
+  if (ms < 1000) {
+    return `${ms} ms`;
+  }
+  if (ms < 60000) {
+    return `${(ms / 1000).toFixed(1)} s`;
+  }
+  return `${Math.floor(ms / 60000)} min ${Math.round((ms % 60000) / 1000)} s`;
+}
+
+/** Lists of what the agent touched, from its own session log. */
+function renderActivityModule(activity: AgentActivity, isCodex: boolean): string {
+  return renderModule('Data used', `
+    <div class="explain">Read from the agent's own session logs (all sessions below combined): what it opened, changed, ran and fetched${isCodex ? '. Codex logs record executions, patches and web searches; file reads are not logged separately' : ', including its subagents'}. These are the inputs that went to the model provider.</div>
+    ${renderActivityGrid(activity, isCodex, 8, 40)}
+  `);
+}
+
+/** The Data used lists: the busiest `visible` entries, up to `limit` behind "show more". */
+function renderActivityGrid(activity: AgentActivity, isCodex: boolean, VISIBLE: number, limit: number): string {
+  const row = ([key, count]: [string, number], format: (key: string) => string): string =>
+    `<li><span class="activity-key" title="${escapeHtml(key)}">${escapeHtml(format(key))}</span>${count > 1 ? `<span class="activity-count">×${count}</span>` : ''}</li>`;
+  // The busiest entries first; the rest behind a "show more" so the card stays short.
+  const list = (title: string, entries: Array<[string, number]>, total: number, emptyNote: string, format: (key: string) => string = (key) => key): string => `
+    <div class="activity-block">
+      <div class="activity-title">${escapeHtml(title)} <span class="subtle">${total}</span></div>
+      ${entries.length > 0
+        ? `<ul class="activity-list">${entries.slice(0, VISIBLE).map((entry) => row(entry, format)).join('')}</ul>${entries.length > VISIBLE ? `<details class="more"><summary>show ${entries.length - VISIBLE} more</summary><ul class="activity-list">${entries.slice(VISIBLE).map((entry) => row(entry, format)).join('')}</ul></details>` : ''}${total > entries.length ? `<div class="subtle">${total - entries.length} more not listed</div>` : ''}`
+        : `<div class="subtle">${escapeHtml(emptyNote)}</div>`}
+    </div>`;
+  const commandRow = (command: AgentActivity['commands'][number]): string =>
+    `<li${command.isError ? ' class="failed"' : ''}><span class="activity-key" title="${escapeHtml(command.command)}"><code>${escapeHtml(command.command)}</code></span><span class="activity-count">${command.isError ? 'failed · ' : ''}${escapeHtml(formatDuration(command.durationMs))}</span></li>`;
+  const commands = activity.commands.slice().reverse().slice(0, limit);
+  const failed = activity.commands.filter((command) => command.isError).length;
+  const permissionText = topEntries(activity.permissions, 6).map(([key, count]) => `${key} ${count}`).join(' · ');
+
+  return `
+    <div class="activity-grid">
+      ${isCodex ? '' : list('Files read', topEntries(activity.filesRead, limit), Object.keys(activity.filesRead).length, 'No file reads recorded.', displayPath)}
+      ${list('Files changed', topEntries(activity.filesChanged, limit), Object.keys(activity.filesChanged).length, 'No file changes recorded.', displayPath)}
+      <div class="activity-block activity-wide">
+        <div class="activity-title">Commands run <span class="subtle">${activity.commandCount}${failed > 0 ? ` · ${failed} failed in the last ${activity.commands.length}` : ''}</span></div>
+        ${commands.length > 0
+          ? `<ul class="activity-list commands">${commands.slice(0, VISIBLE).map(commandRow).join('')}</ul>${commands.length > VISIBLE ? `<details class="more"><summary>show ${commands.length - VISIBLE} more (newest first)</summary><ul class="activity-list commands">${commands.slice(VISIBLE).map(commandRow).join('')}</ul></details>` : ''}`
+          : '<div class="subtle">No commands recorded.</div>'}
+      </div>
+      ${list('Searches', topEntries(activity.searches, limit), Object.keys(activity.searches).length, 'No code searches recorded.')}
+      ${list('Web pages and searches', topEntries(activity.web, limit), Object.keys(activity.web).length, 'No web access recorded.')}
+      ${list('Web domains', topEntries(activity.webDomains, limit), Object.keys(activity.webDomains).length, 'No web domains recorded.')}
+      ${list('MCP servers', topEntries(activity.mcpServers, limit), Object.keys(activity.mcpServers).length, 'No MCP tools used.')}
+      ${Object.keys(activity.skills).length > 0 ? list('Skills', topEntries(activity.skills, limit), Object.keys(activity.skills).length, '') : ''}
+    </div>
+    <div class="stat-line">Tool errors <b>${activity.toolErrors}</b>${activity.toolErrors > 0 ? ` <span class="subtle">(${escapeHtml(topEntries(activity.toolErrorsByName, 5).map(([name, count]) => `${name} ${count}`).join(', '))})</span>` : ''}${permissionText ? ` · Permissions <span class="subtle">${escapeHtml(permissionText)}</span>` : ''}</div>
+  `;
+}
+
+/** Subagents the agent started, with their task, usage and final report. */
+function renderSubagentsModule(subagents: SubagentView[]): string {
+  return renderModule(`Subagents (${subagents.length})`, `
+    <div class="explain">Each subagent works in its own context with its own model calls. The task is what it was asked to do; the report is the last thing it wrote back.</div>
+    ${renderSubagentRows(subagents)}
+  `);
+}
+
+function renderSubagentRows(subagents: SubagentView[]): string {
+  return `
+    <div class="subagent-list">
+      ${subagents.map((agent) => {
+        const facts = [
+          agent.model || '',
+          agent.tokens !== undefined ? `${formatTokenCount(agent.tokens)} tokens` : '',
+          agent.apiCalls !== undefined ? `${agent.apiCalls} calls` : '',
+          agent.toolCalls !== undefined ? `${agent.toolCalls} tool calls` : '',
+          agent.filesRead ? `${agent.filesRead} files read` : '',
+          agent.filesChanged ? `${agent.filesChanged} files changed` : '',
+          agent.commands ? `${agent.commands} commands` : '',
+          formatDuration(agent.durationMs)
+        ].filter(Boolean).join(' · ');
+        return `
+        <details class="subagent">
+          <summary>
+            <span class="subagent-type">${escapeHtml(agent.agentType)}</span>
+            <span class="subagent-desc">${escapeHtml(agent.description)}</span>
+            <span class="status-word ${agent.status === 'running' ? '' : agent.status === 'failed' ? 'hot' : 'none'}">${escapeHtml(agent.status)}</span>
+          </summary>
+          <div class="subagent-body">
+            <div class="subtle">${escapeHtml(new Date(agent.startedAt).toLocaleString())}${facts ? ` · ${escapeHtml(facts)}` : ''}</div>
+            ${agent.task ? `<div class="subagent-label">Task</div><div class="subagent-text">${escapeHtml(agent.task)}</div>` : ''}
+            ${agent.report ? `<div class="subagent-label">Report</div><div class="subagent-text">${escapeHtml(agent.report)}</div>` : '<div class="subtle">No report recorded yet.</div>'}
+          </div>
+        </details>`;
+      }).join('')}
+    </div>`;
+}
+
+function formatSessionTime(at: number | undefined): string {
+  return at ? new Date(at).toLocaleString(undefined, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }) : 'unknown time';
+}
+
+/** One row per session; opening a row shows that session's own prompt, data used and subagents. */
+function renderSessionsModule(sessions: SessionView[], isCodex: boolean): string {
+  return renderModule(`Sessions (${sessions.length})`, `
+    <div class="explain">The most recent sessions from the last 7 days, newest first. Open one to see its first prompt and exactly what it read, changed, ran and fetched${isCodex ? '' : ', including its subagents'}. Figures are whole-session totals, so Reset does not change them.</div>
+    <div class="subagent-list">
+      ${sessions.map((session) => {
+        const activity = session.activity;
+        const facts = [
+          session.model || '',
+          `${formatTokenCount(session.tokens)} tokens`,
+          session.modelCalls ? `${session.modelCalls} model calls` : '',
+          session.toolCalls ? `${session.toolCalls} tool calls` : '',
+          activity && !isCodex ? `${Object.keys(activity.filesRead).length} files read` : '',
+          activity ? `${Object.keys(activity.filesChanged).length} files changed` : '',
+          activity ? `${activity.commandCount} commands` : '',
+          session.subagents.length > 0 ? `${session.subagents.length} subagents` : '',
+          session.startedAt && session.lastAt && session.lastAt > session.startedAt ? `active over ${formatDuration(session.lastAt - session.startedAt)}` : ''
+        ].filter(Boolean).join(' · ');
+        const live = session.live ? LIVE_STATE_LABELS[session.live.state] || { word: session.live.state, cls: 'none' } : undefined;
+        return `
+        <details class="subagent session">
+          <summary>
+            <span class="session-when">${escapeHtml(formatSessionTime(session.lastAt || session.startedAt))}</span>
+            <span class="subagent-desc">${escapeHtml(session.title)}</span>
+            ${live ? `<span class="status-word ${live.cls}">${escapeHtml(live.word)}</span>` : ''}
+          </summary>
+          <div class="subagent-body">
+            <div class="subtle">Started ${escapeHtml(formatSessionTime(session.startedAt))} · ${escapeHtml(facts)}</div>
+            <div class="subtle">Session ${escapeHtml(session.id)}</div>
+            ${session.firstPrompt ? `<div class="subagent-label">First prompt</div><div class="subagent-text">${escapeHtml(session.firstPrompt)}</div>` : ''}
+            ${activity ? `<div class="subagent-label">Data used in this session</div>${renderActivityGrid(activity, isCodex, 5, 20)}` : ''}
+            ${session.subagents.length > 0 ? `<div class="subagent-label">Subagents in this session (${session.subagents.length})</div>${renderSubagentRows(session.subagents)}` : ''}
+          </div>
+        </details>`;
+      }).join('')}
+    </div>
+  `);
+}
+
+/** Token mix and activity, for providers whose logs report them per API call. */
+function renderUsageAnalytics(analytics: UsageAnalytics): string {
+  const inputSide = analytics.freshInputTokens + analytics.cacheReadTokens + analytics.cacheWriteTokens;
+  const share = (value: number): string => (inputSide > 0 ? `${Math.round((value / inputSide) * 100)}% of input` : '');
+  const cacheHit = inputSide > 0 ? Math.round((analytics.cacheReadTokens / inputSide) * 100) : 0;
+  const cell = (label: string, value: string, note: string, help: string): string => `
+    <div class="token-cell" title="${escapeHtml(help)}">
+      <div class="token-label">${escapeHtml(label)}</div>
+      <div class="token-value">${escapeHtml(value)}</div>
+      ${note ? `<div class="token-note">${escapeHtml(note)}</div>` : ''}
+    </div>`;
+  const topTools = Object.entries(analytics.toolsByName).sort((a, b) => b[1] - a[1]).slice(0, 8);
+  const span = analytics.firstAt && analytics.lastAt
+    ? `${new Date(analytics.firstAt).toLocaleString()} to ${new Date(analytics.lastAt).toLocaleString()}`
+    : '';
+  const sessionNote = analytics.subagentSessions > 0 ? `+ ${analytics.subagentSessions} subagent${analytics.subagentSessions === 1 ? '' : 's'}` : '';
+  const perPrompt = analytics.userPrompts > 0 ? `${(analytics.apiCalls / analytics.userPrompts).toFixed(1)} per prompt` : '';
+
+  return `
+      <div class="stat-group">
+        <div class="stat-group-label">Token mix</div>
+        <div class="token-strip">
+          ${cell('Fresh input', formatTokenCount(analytics.freshInputTokens), share(analytics.freshInputTokens), 'Input tokens sent without the prompt cache.')}
+          ${cell('Cache read', formatTokenCount(analytics.cacheReadTokens), share(analytics.cacheReadTokens), 'Input served from the prompt cache: earlier conversation re-sent on each call at a reduced rate.')}
+          ${cell('Cache write', formatTokenCount(analytics.cacheWriteTokens), share(analytics.cacheWriteTokens), 'Input written to the prompt cache for later calls.')}
+          ${cell('Output', formatTokenCount(analytics.outputTokens), analytics.thinkingTokens > 0 ? `${formatTokenCount(analytics.thinkingTokens)} thinking` : '', 'Tokens the model generated, including extended thinking.')}
+        </div>
+        <div class="stat-line">Cache hit rate <b>${cacheHit}%</b> <span class="subtle">(share of input read from cache; higher is cheaper and faster)</span></div>
+      </div>
+      <div class="stat-group">
+        <div class="stat-group-label">Activity</div>
+        <div class="token-strip">
+          ${cell('Sessions', String(analytics.sessions), sessionNote, 'Session logs read for this workspace from the last 7 days.')}
+          ${cell('Prompts', String(analytics.userPrompts), '', 'Messages you typed.')}
+          ${cell('API calls', String(analytics.apiCalls), perPrompt, 'Model requests: each prompt usually takes several, one per tool step.')}
+          ${cell('Tool calls', String(analytics.toolCalls), '', 'Tools the agent ran: file reads, edits, shell commands, searches.')}
+        </div>
+        <div class="stat-line">Compactions <b>${analytics.compactions}</b> · Web requests <b>${analytics.webRequests}</b>${span ? ` · <span class="subtle">${escapeHtml(span)}</span>` : ''}</div>
+        ${topTools.length > 0 ? `<div class="tool-chips" aria-label="Most used tools">${topTools.map(([name, count]) => `<span class="tool-chip">${escapeHtml(name)} <b>${count}</b></span>`).join('')}</div>` : ''}
+      </div>`;
+}
+
 function renderRateLimitUsed(agent: AgentSnapshot): string {
   if (agent.rateLimitUsedPercent === undefined) {
-    return '<span>Not exposed</span>';
+    return '<span class="na" title="Not exposed by this provider">—</span>';
   }
 
   return `<span>${Math.round(agent.rateLimitUsedPercent)}%</span><small>${escapeHtml(agent.rateLimitLabel || 'Rate limit')}</small>`;
@@ -4177,7 +4377,7 @@ function renderRateLimitUsed(agent: AgentSnapshot): string {
 
 function renderRateLimitClock(agent: AgentSnapshot): string {
   if (!agent.rateLimitResetAt) {
-    return '<span>Not exposed</span><small>local source unavailable</small>';
+    return '<span class="na" title="Not exposed by this provider">—</span><small>local source unavailable</small>';
   }
 
   return `<span>${escapeHtml(formatResetCountdown(agent.rateLimitResetAt))}</span><small>${escapeHtml(agent.rateLimitLabel || 'Rate limit')} · ${escapeHtml(new Date(agent.rateLimitResetAt).toLocaleTimeString())}</small>`;
@@ -4215,7 +4415,7 @@ function renderPrivacyTelemetry(snapshots: AgentSnapshot[]): string {
 
 function renderAgentPrivacyTelemetry(agent: AgentSnapshot): string {
   const filesRead = agent.details
-    .filter((detail) => detail.label.includes(path.sep) || detail.note.toLowerCase().includes('document') || detail.note.toLowerCase().includes('file'))
+    .filter((detail) => /[\\/]/.test(detail.label) || /document|file|editor/i.test(detail.note))
     .slice(0, 10);
   const logsRead = agent.diagnostics
     .filter((diagnostic) => diagnostic.label.toLowerCase().includes('log') || diagnostic.note.toLowerCase().includes('usage') || diagnostic.note.toLowerCase().includes('session'))
@@ -4232,7 +4432,7 @@ function renderAgentPrivacyTelemetry(agent: AgentSnapshot): string {
   const findings = getPrivacyFindings(agent);
 
   return `
-    <section class="privacy-agent" style="--accent: ${agent.accent}">
+    <section class="privacy-agent">
       <div class="privacy-head">
         <div>
           <div class="agent-name">${escapeHtml(agent.name)}</div>
@@ -4269,6 +4469,12 @@ function renderAgentPrivacyTelemetry(agent: AgentSnapshot): string {
       ${renderPrivacyFindings(findings)}
       ${renderPrivacyRows('Private information that should not leave this computer', sensitiveDataInventory(agent), 'danger')}
       ${renderModelAccessPrivacy(agent.models, agent.access)}
+      ${agent.activity ? renderPrivacyRows('Observed in the session log: files the agent read (their contents went to the model)', topEntries(agent.activity.filesRead, 25).map(([file, count]) => [displayPath(file), `read ${count} time${count === 1 ? '' : 's'}`, 'danger'])) : ''}
+      ${agent.activity ? renderPrivacyRows('Observed in the session log: files the agent changed', topEntries(agent.activity.filesChanged, 25).map(([file, count]) => [displayPath(file), `changed ${count} time${count === 1 ? '' : 's'}`, 'sensitive'])) : ''}
+      ${agent.activity ? renderPrivacyRows('Observed in the session log: web and external services', [
+        ...topEntries(agent.activity.webDomains, 15).map(([domain, count]): [string, string, PrivacyRisk] => [domain, `${count} request${count === 1 ? '' : 's'} or result${count === 1 ? '' : 's'}`, 'sensitive']),
+        ...topEntries(agent.activity.mcpServers, 15).map(([server, count]): [string, string, PrivacyRisk] => [`MCP: ${server}`, `${count} tool call${count === 1 ? '' : 's'}`, 'sensitive'])
+      ]) : ''}
       ${renderPrivacyRows('Files, folders, and local sources read', filesRead.map((detail) => [detail.label, detail.note, 'sensitive']))}
       ${renderPrivacyRows('Usage logs and status sources', agent.diagnostics.map((diagnostic) => [diagnostic.label, `${diagnostic.status}: ${diagnostic.note}`, diagnostic.status === 'exact' ? 'sensitive' : 'safe']))}
       ${renderPrivacyRows('Recent model interactions collected', recentMessages.map((message) => [
@@ -4666,25 +4872,31 @@ function exposureDefinition(exposure: ExposureStatus): string {
 function redactEvidence(value: string): string {
   const normalized = value.replace(/\s+/g, ' ').trim();
 
+  // Never show the tail of a value: secrets often keep their entropy at the end.
   if (normalized.length <= 12) {
-    return normalized.replace(/.(?=.{3})/g, '*');
+    const keep = normalized.length > 6 ? 2 : 0;
+    return `${normalized.slice(0, keep)}${'*'.repeat(normalized.length - keep)}`;
   }
 
-  if (normalized.includes('@')) {
-    return normalized.replace(/\b([^@\s]{1,2})[^@\s]*@([^.\s]{1,2})[^.\s]*(\.[A-Z]{2,})\b/gi, '$1***@$2***$3');
+  // The email and path formats keep part of the value readable, so they are only
+  // used when the whole value is an email or a path. Anything else (a source line,
+  // a comment, a password containing "@") falls through to the generic mask.
+  const email = /^([^@\s]{1,2})[^@\s]*@([^.@\s]{1,2})[^@\s]*(\.[A-Za-z]{2,})$/.exec(normalized);
+  if (email) {
+    return `${email[1]}***@${email[2]}***${email[3]}`;
   }
 
-  if (normalized.startsWith('/')) {
+  if (/^\/[^\s'"`=:;,()<>]+$/.test(normalized)) {
     const parts = normalized.split('/').filter(Boolean);
     return `/${parts.slice(0, 2).join('/')}/.../${parts.slice(-1)[0] || ''}`;
   }
 
-  if (/^[A-Za-z]:\\/.test(normalized)) {
+  if (/^[A-Za-z]:\\[^\s'"`=;,()<>]*$/.test(normalized)) {
     const parts = normalized.split('\\').filter(Boolean);
     return `${parts.slice(0, 2).join('\\')}\\...\\${parts.slice(-1)[0] || ''}`;
   }
 
-  return `${normalized.slice(0, 6)}...${normalized.slice(-4)}`;
+  return `${normalized.slice(0, 6)}...`;
 }
 
 function formatModelUsageScope(model: ModelBreakdown): string {
@@ -4798,7 +5010,12 @@ function getDashboardMessageDetails(snapshots: AgentSnapshot[]): Record<string, 
   }> = {};
 
   for (const agent of snapshots) {
-    for (const message of agent.messages.slice(0, 24)) {
+    // Every row the dashboard renders must have a detail entry, including per-model rows.
+    const rendered = new Map<string, MessageRecord>();
+    for (const message of [...agent.messages.slice(0, 24), ...agent.models.flatMap((model) => model.recentMessages)]) {
+      rendered.set(message.id, message);
+    }
+    for (const message of rendered.values()) {
       details[message.id] = {
         title: message.note,
         meta: `${agent.name}${message.modelName ? ` · ${message.modelName}` : ''} · ${new Date(message.createdAt).toLocaleString()}`,
@@ -4877,8 +5094,8 @@ function renderLocalVerdictPanel(
             <div class="subtle">Workspace: ${escapeHtml(workspaceNames)}</div>
           </div>
           <div class="actions">
-            <button type="button" style="--accent: #7aa8ff" data-command="aiTrustLayer.configureLocalLlm"${analyzing ? ' disabled' : ''}>Select LLM</button>
-            <button type="button" style="--accent: #0f766e" data-command="agentInspector.analyzeLocalVerdict"${hasModel && !analyzing ? '' : ' disabled'}>${analyzing ? 'Analyzing...' : 'Analyse'}</button>
+            <button type="button" data-command="aiTrustLayer.configureLocalLlm"${analyzing ? ' disabled' : ''}>Select LLM</button>
+            <button type="button" class="primary" data-command="agentInspector.analyzeLocalVerdict"${hasModel && !analyzing ? '' : ' disabled'}>${analyzing ? 'Analyzing...' : 'Analyse'}</button>
           </div>
         </div>
         ${body}
@@ -4909,7 +5126,7 @@ function renderUrgentPrecheck(items: UrgentPrecheckItem[]): string {
           <div class="pill-value">
             ${escapeHtml(item.evidence)}. ${escapeHtml(item.action)}
             ${item.snippet ? `<div class="evidence">${escapeHtml(item.snippet)}</div>` : ''}
-            ${item.filePath ? `<button type="button" style="--accent: #ee6b6e" data-command="agentInspector.openUrgentLeak" data-file-path="${escapeHtml(item.filePath)}" data-line-number="${item.lineNumber || 1}">Open file</button>` : ''}
+            ${item.filePath ? `<button type="button" data-command="agentInspector.openUrgentLeak" data-file-path="${escapeHtml(item.filePath)}" data-line-number="${item.lineNumber || 1}">Open file</button>` : ''}
           </div>
         </div>
       `).join('')}
@@ -4974,30 +5191,58 @@ function renderMarkdownish(input: string): string {
 }
 
 async function refreshWorkspaceUrgentPrecheck(force = false): Promise<void> {
-  const folders = vscode.workspace.workspaceFolders || [];
-  const key = folders.map((folder) => folder.uri.fsPath).sort().join('|');
-  const fresh = key === workspaceUrgentScanKey && Date.now() - workspaceUrgentScanAt < WORKSPACE_URGENT_SCAN_TTL_MS;
-
-  if (!force && fresh) {
+  if (!isWorkspaceTrusted()) {
+    workspaceUrgentItems = [];
     return;
   }
 
-  if (workspaceUrgentScanPromise) {
+  // Wait for at most one scan already running plus one scan of our own, so a stream of
+  // saves can never keep a refresh waiting. A scan overtaken by a save still publishes its
+  // (at most one save old) result but stays marked stale, so the next refresh rescans.
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const folders = vscode.workspace.workspaceFolders || [];
+    const key = workspaceFolderKey(folders);
+    const fresh = key === workspaceUrgentScanKey && Date.now() - workspaceUrgentScanAt < WORKSPACE_URGENT_SCAN_TTL_MS;
+
+    if (!force && fresh) {
+      return;
+    }
+
+    if (workspaceUrgentScanPromise) {
+      await workspaceUrgentScanPromise;
+      force = false;
+      continue;
+    }
+
+    const generation = workspaceUrgentScanGeneration;
+    workspaceUrgentScanPromise = scanWorkspaceUrgentItems(folders)
+      .then((items) => {
+        if (workspaceFolderKey(vscode.workspace.workspaceFolders || []) !== key) {
+          return; // folders changed during the scan: never show items for removed folders
+        }
+        workspaceUrgentItems = items;
+        if (generation === workspaceUrgentScanGeneration) {
+          workspaceUrgentScanKey = key;
+          workspaceUrgentScanAt = Date.now();
+        }
+      })
+      .finally(() => {
+        workspaceUrgentScanPromise = undefined;
+      });
+
     await workspaceUrgentScanPromise;
     return;
   }
+}
 
-  workspaceUrgentScanPromise = scanWorkspaceUrgentItems(folders)
-    .then((items) => {
-      workspaceUrgentItems = items;
-      workspaceUrgentScanKey = key;
-      workspaceUrgentScanAt = Date.now();
-    })
-    .finally(() => {
-      workspaceUrgentScanPromise = undefined;
-    });
+function workspaceFolderKey(folders: readonly vscode.WorkspaceFolder[]): string {
+  return folders.map((folder) => folder.uri.fsPath).sort().join('|');
+}
 
-  await workspaceUrgentScanPromise;
+function invalidateWorkspaceUrgentScan(): void {
+  workspaceUrgentScanGeneration += 1;
+  workspaceUrgentScanKey = '';
+  workspaceUrgentScanAt = 0;
 }
 
 async function scanWorkspaceUrgentItems(folders: readonly vscode.WorkspaceFolder[]): Promise<UrgentPrecheckItem[]> {
@@ -5053,8 +5298,14 @@ async function scanWorkspaceUrgentItems(folders: readonly vscode.WorkspaceFolder
     }
   };
 
+  const exclusions = getWorkspaceScanExclusions(folders);
+  const isExcluded = (fsPath: string): boolean => {
+    const candidate = comparablePath(fsPath);
+    return exclusions.some((excluded) => isPathInside(candidate, excluded));
+  };
+
   const walk = async (dir: string): Promise<void> => {
-    if (visitedFiles >= WORKSPACE_URGENT_MAX_FILES) {
+    if (visitedFiles >= WORKSPACE_URGENT_MAX_FILES || isExcluded(dir)) {
       return;
     }
 
@@ -5076,7 +5327,7 @@ async function scanWorkspaceUrgentItems(folders: readonly vscode.WorkspaceFolder
           continue;
         }
         await walk(full);
-      } else if (entry.isFile()) {
+      } else if (entry.isFile() && !isExcluded(full)) {
         await scanFile(full);
       }
     }
@@ -5087,6 +5338,43 @@ async function scanWorkspaceUrgentItems(folders: readonly vscode.WorkspaceFolder
   }
 
   return out.slice(0, 40);
+}
+
+/** Project-scan exclusions (settings plus the stored list); relative entries resolve against each folder. */
+function getWorkspaceScanExclusions(folders: readonly vscode.WorkspaceFolder[]): string[] {
+  const entries = [...getPolicy(extensionContext).projectScanExclusions, ...getProjectExclusions(extensionContext)]
+    .map((entry) => entry.trim())
+    .filter(Boolean);
+  const resolved = new Set<string>();
+  for (const entry of entries) {
+    if (path.isAbsolute(entry)) {
+      resolved.add(comparablePath(entry));
+    } else {
+      for (const folder of folders) {
+        resolved.add(comparablePath(path.join(folder.uri.fsPath, entry)));
+      }
+    }
+  }
+  return [...resolved];
+}
+
+/** True when the session ran inside an open workspace folder, or nothing says otherwise. */
+function signalInWorkspace(signal: UsageFileSignal): boolean {
+  const folders = vscode.workspace.workspaceFolders || [];
+  if (!signal.cwd || folders.length === 0) {
+    return true;
+  }
+  const cwd = comparablePath(signal.cwd);
+  return folders.some((folder) => isPathInside(cwd, comparablePath(folder.uri.fsPath)));
+}
+
+function comparablePath(fsPath: string): string {
+  const normalized = path.resolve(fsPath).replace(/\\/g, '/').replace(/\/+$/, '');
+  return process.platform === 'win32' || process.platform === 'darwin' ? normalized.toLowerCase() : normalized;
+}
+
+function isPathInside(candidate: string, root: string): boolean {
+  return candidate === root || candidate.startsWith(`${root}/`);
 }
 
 function shouldSkipWorkspaceSecretDir(name: string): boolean {
@@ -5177,7 +5465,7 @@ function jsonForScript(value: unknown): string {
 }
 
 function createNonce(): string {
-  return `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 12)}`;
+  return crypto.randomBytes(16).toString('base64');
 }
 
 function formatTokenCount(value: number): string {

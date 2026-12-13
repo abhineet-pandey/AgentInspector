@@ -1,20 +1,25 @@
+import * as fs from "fs";
 import * as path from "path";
 import * as vscode from "vscode";
 import { CustomSecurityRule, TrustPolicy } from "./types";
+import { validateUserRegex } from "./userRegex";
+import { DEFAULT_REDACTION_PATTERNS } from "./redaction";
 
+/** Scope locks are absolute paths of one project, so they live in workspace state. */
 const SCOPE_LOCKS_KEY = "scopeLocks";
 
 export function getPolicy(context: vscode.ExtensionContext): TrustPolicy {
   const cfg = vscode.workspace.getConfiguration("aiTrustLayer");
-  const scopeLocks = context.globalState.get<string[]>(SCOPE_LOCKS_KEY, []);
+  const scopeLocks = getScopeLocks(context);
 
   return {
     domainAllowlist: cfg.get<string[]>("domainAllowlist", []),
     domainDenylist: cfg.get<string[]>("domainDenylist", []),
-    redactionPatterns: cfg.get<string[]>("redactionPatterns", []),
+    redactionPatterns: cfg.get<string[]>("redactionPatterns", [...DEFAULT_REDACTION_PATTERNS]),
     privacyMode: cfg.get<boolean>("privacyMode", true),
     defaultModelProvider: cfg.get<"local" | "cloud">("defaultModelProvider", "local"),
     cloudEndpoint: cfg.get<string>("cloudEndpoint", "https://api.openai.com/v1/responses"),
+    cloudModel: cfg.get<string>("cloudModel", "gpt-4.1-mini").trim() || "gpt-4.1-mini",
     localLlm: {
       provider: "ollama",
       endpoint: normalizeEndpoint(cfg.get<string>("ollamaEndpoint", "http://localhost:11434")),
@@ -45,6 +50,8 @@ function parseCustomRules(input: unknown[]): CustomSecurityRule[] {
     if (
       typeof obj.name === "string" &&
       typeof obj.pattern === "string" &&
+      // Rules typed straight into settings get the same checks as added or imported ones.
+      !validateUserRegex(obj.pattern) &&
       typeof obj.category === "string" &&
       (target === "project" || target === "extension" || target === "both") &&
       (sev === "high" || sev === "medium" || sev === "low")
@@ -61,8 +68,12 @@ function parseCustomRules(input: unknown[]): CustomSecurityRule[] {
   return out;
 }
 
+export function getScopeLocks(context: vscode.ExtensionContext): string[] {
+  return context.workspaceState.get<string[]>(SCOPE_LOCKS_KEY, []);
+}
+
 export async function setScopeLocks(context: vscode.ExtensionContext, paths: string[]): Promise<void> {
-  await context.globalState.update(SCOPE_LOCKS_KEY, paths);
+  await context.workspaceState.update(SCOPE_LOCKS_KEY, paths);
 }
 
 export function domainAllowed(url: string, policy: TrustPolicy): { ok: boolean; reason?: string } {
@@ -100,6 +111,34 @@ export function pathWithinScope(filePath: string, policy: TrustPolicy): boolean 
   });
 }
 
+/**
+ * Real path with forward slashes and no trailing slash, so a symlink inside an allowed
+ * folder that points outside it is judged by where it really leads. Case is folded only
+ * on platforms whose default file systems are case-insensitive.
+ */
 function normalizeFsPath(input: string): string {
-  return path.resolve(input).replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+  const normalized = resolveRealPath(input).replace(/\\/g, "/").replace(/\/+$/, "");
+  return process.platform === "win32" || process.platform === "darwin" ? normalized.toLowerCase() : normalized;
+}
+
+/**
+ * fs.realpathSync.native of `input`; for a path that does not exist yet (a file about to
+ * be created), the real path of its nearest existing ancestor plus the remaining segments.
+ */
+function resolveRealPath(input: string): string {
+  const resolved = path.resolve(input);
+  const remaining: string[] = [];
+  let current = resolved;
+  for (;;) {
+    try {
+      return path.join(fs.realpathSync.native(current), ...remaining);
+    } catch {
+      const parent = path.dirname(current);
+      if (parent === current) {
+        return resolved;
+      }
+      remaining.unshift(path.basename(current));
+      current = parent;
+    }
+  }
 }

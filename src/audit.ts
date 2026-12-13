@@ -1,3 +1,4 @@
+import * as path from "path";
 import * as vscode from "vscode";
 import { DiffEditSnapshot, LlmInsight, MessageAuditEntry, OutboundEvent, ProjectAnalysis } from "./types";
 
@@ -9,73 +10,98 @@ const MESSAGE_AUDIT_KEY = "messageAudit";
 const LLM_INSIGHT_KEY = "llmInsight";
 
 export function appendOutboundEvent(context: vscode.ExtensionContext, event: OutboundEvent): void {
-  const events = context.globalState.get<OutboundEvent[]>(OUTBOUND_EVENTS_KEY, []);
+  const events = context.workspaceState.get<OutboundEvent[]>(OUTBOUND_EVENTS_KEY, []);
   events.unshift(event);
-  context.globalState.update(OUTBOUND_EVENTS_KEY, events.slice(0, 300));
+  context.workspaceState.update(OUTBOUND_EVENTS_KEY, events.slice(0, 300));
 }
 
 export function getOutboundEvents(context: vscode.ExtensionContext): OutboundEvent[] {
-  return context.globalState.get<OutboundEvent[]>(OUTBOUND_EVENTS_KEY, []);
+  return context.workspaceState.get<OutboundEvent[]>(OUTBOUND_EVENTS_KEY, []);
 }
 
-export function saveEditSnapshot(context: vscode.ExtensionContext, token: string, snapshot: DiffEditSnapshot): void {
-  const snapshots = context.globalState.get<Record<string, DiffEditSnapshot>>(EDIT_SNAPSHOTS_KEY, {});
+// Snapshots hold full file contents (possibly secrets), so keep only the most recent few.
+const MAX_EDIT_SNAPSHOTS = 10;
+
+export function saveEditSnapshot(context: vscode.ExtensionContext, token: string, snapshot: DiffEditSnapshot): Thenable<void> {
+  const snapshots = { ...context.workspaceState.get<Record<string, DiffEditSnapshot>>(EDIT_SNAPSHOTS_KEY, {}) };
   snapshots[token] = snapshot;
-  context.globalState.update(EDIT_SNAPSHOTS_KEY, snapshots);
+  const kept = Object.entries(snapshots)
+    .sort((a, b) => b[1].timestamp.localeCompare(a[1].timestamp))
+    .slice(0, MAX_EDIT_SNAPSHOTS);
+  return context.workspaceState.update(EDIT_SNAPSHOTS_KEY, Object.fromEntries(kept));
 }
 
 export function getEditSnapshot(context: vscode.ExtensionContext, token: string): DiffEditSnapshot | undefined {
-  const snapshots = context.globalState.get<Record<string, DiffEditSnapshot>>(EDIT_SNAPSHOTS_KEY, {});
+  const snapshots = context.workspaceState.get<Record<string, DiffEditSnapshot>>(EDIT_SNAPSHOTS_KEY, {});
   return snapshots[token];
 }
 
-export function getLatestSnapshotToken(context: vscode.ExtensionContext): string | undefined {
-  const snapshots = context.globalState.get<Record<string, DiffEditSnapshot>>(EDIT_SNAPSHOTS_KEY, {});
-  const entries = Object.entries(snapshots);
-  entries.sort((a, b) => b[1].timestamp.localeCompare(a[1].timestamp));
-  return entries[0]?.[0];
+export function deleteEditSnapshot(context: vscode.ExtensionContext, token: string): Thenable<void> {
+  const snapshots = { ...context.workspaceState.get<Record<string, DiffEditSnapshot>>(EDIT_SNAPSHOTS_KEY, {}) };
+  delete snapshots[token];
+  return context.workspaceState.update(EDIT_SNAPSHOTS_KEY, snapshots);
+}
+
+/** The token of the newest snapshot for `filePath`, if any. */
+export function getLatestSnapshotTokenForFile(context: vscode.ExtensionContext, filePath: string): string | undefined {
+  const target = normalizeSnapshotPath(filePath);
+  const snapshots = context.workspaceState.get<Record<string, DiffEditSnapshot>>(EDIT_SNAPSHOTS_KEY, {});
+  return Object.entries(snapshots)
+    .filter(([, snapshot]) => normalizeSnapshotPath(snapshot.filePath) === target)
+    .sort((a, b) => b[1].timestamp.localeCompare(a[1].timestamp))[0]?.[0];
+}
+
+function normalizeSnapshotPath(filePath: string): string {
+  const resolved = path.resolve(filePath);
+  return process.platform === "win32" ? resolved.toLowerCase() : resolved;
 }
 
 export function saveProjectAnalysis(context: vscode.ExtensionContext, analysis: ProjectAnalysis): void {
-  context.globalState.update(PROJECT_ANALYSIS_KEY, analysis);
+  context.workspaceState.update(PROJECT_ANALYSIS_KEY, analysis);
 }
 
 export function getProjectAnalysis(context: vscode.ExtensionContext): ProjectAnalysis | undefined {
-  return context.globalState.get<ProjectAnalysis>(PROJECT_ANALYSIS_KEY);
+  return context.workspaceState.get<ProjectAnalysis>(PROJECT_ANALYSIS_KEY);
 }
 
-export function setProjectExclusions(context: vscode.ExtensionContext, exclusions: string[]): void {
-  context.globalState.update(PROJECT_EXCLUSIONS_KEY, exclusions);
+/** Exclusions are per workspace: paths from one project mean nothing in another. */
+export function setProjectExclusions(context: vscode.ExtensionContext, exclusions: string[]): Thenable<void> {
+  return context.workspaceState.update(PROJECT_EXCLUSIONS_KEY, exclusions);
 }
 
 export function getProjectExclusions(context: vscode.ExtensionContext): string[] {
-  return context.globalState.get<string[]>(PROJECT_EXCLUSIONS_KEY, []);
+  return context.workspaceState.get<string[]>(PROJECT_EXCLUSIONS_KEY, []);
 }
 
 export function appendMessageAuditEntry(context: vscode.ExtensionContext, entry: MessageAuditEntry): void {
-  const entries = context.globalState.get<MessageAuditEntry[]>(MESSAGE_AUDIT_KEY, []);
+  const entries = context.workspaceState.get<MessageAuditEntry[]>(MESSAGE_AUDIT_KEY, []);
   entries.unshift(entry);
-  context.globalState.update(MESSAGE_AUDIT_KEY, entries.slice(0, 500));
+  context.workspaceState.update(MESSAGE_AUDIT_KEY, entries.slice(0, 500));
 }
 
 export function getMessageAuditEntries(context: vscode.ExtensionContext): MessageAuditEntry[] {
-  return context.globalState.get<MessageAuditEntry[]>(MESSAGE_AUDIT_KEY, []);
+  return context.workspaceState.get<MessageAuditEntry[]>(MESSAGE_AUDIT_KEY, []);
 }
 
 export function saveLlmInsight(context: vscode.ExtensionContext, insight: LlmInsight): void {
-  context.globalState.update(LLM_INSIGHT_KEY, insight);
+  context.workspaceState.update(LLM_INSIGHT_KEY, insight);
 }
 
 export function getLlmInsight(context: vscode.ExtensionContext): LlmInsight | undefined {
-  return context.globalState.get<LlmInsight>(LLM_INSIGHT_KEY);
+  return context.workspaceState.get<LlmInsight>(LLM_INSIGHT_KEY);
+}
+
+/** Drops the saved insight, e.g. after a new scan makes it describe stale results. */
+export function clearLlmInsight(context: vscode.ExtensionContext): Thenable<void> {
+  return context.workspaceState.update(LLM_INSIGHT_KEY, undefined);
 }
 
 export function replaceExtensionMessageAuditEntries(
   context: vscode.ExtensionContext,
   entries: MessageAuditEntry[]
 ): void {
-  const existing = context.globalState.get<MessageAuditEntry[]>(MESSAGE_AUDIT_KEY, []);
+  const existing = context.workspaceState.get<MessageAuditEntry[]>(MESSAGE_AUDIT_KEY, []);
   const preserved = existing.filter((e) => e.sourceType !== "extension");
   const merged = [...entries, ...preserved];
-  context.globalState.update(MESSAGE_AUDIT_KEY, merged.slice(0, 500));
+  context.workspaceState.update(MESSAGE_AUDIT_KEY, merged.slice(0, 500));
 }

@@ -1,0 +1,49 @@
+name: CI
+
+# Checks every push to main and every pull request: lint, tests, and that both
+# marketplace packages build. Runs on Linux and Windows because the release
+# scripts behave differently there.
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - run: npm ci
+      - run: npm run lint
+      - run: npm test
+
+      - name: Package for the VS Code Marketplace
+        run: npx vsce package --out agent-inspector-marketplace.vsix
+
+      - name: Package for Open VSX
+        run: npm run package:ovsx
+
+      - name: Keep the packages for inspection
+        if: matrix.os == 'ubuntu-latest'
+        uses: actions/upload-artifact@v4
+        with:
+          name: vsix-packages
+          path: "*.vsix"
+          retention-days: 7

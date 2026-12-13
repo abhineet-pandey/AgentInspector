@@ -9,3 +9,4 @@ dist/**/*.map
 dist/test/**
 media/*.gif
 eslint.config.js
+.github/**

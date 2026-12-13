@@ -24,14 +24,31 @@ try {
     ...manifest,
     publisher: namespace
   };
+  // dist/ was compiled before this script ran and is copied above; the temporary folder has
+  // no tsconfig.json, so vsce must not run the compile step again there.
+  if (openVsxManifest.scripts) {
+    openVsxManifest.scripts = { ...openVsxManifest.scripts };
+    delete openVsxManifest.scripts["vscode:prepublish"];
+  }
   fs.writeFileSync(path.join(tempRoot, "package.json"), `${JSON.stringify(openVsxManifest, null, 2)}\n`);
 
-  const vsceBin = path.join(root, "node_modules", ".bin", process.platform === "win32" ? "vsce.cmd" : "vsce");
-  execFileSync(vsceBin, ["package", "--out", outFile], {
+  // Run vsce's JavaScript entry with Node itself: Windows refuses to spawn .cmd shims
+  // without a shell (EINVAL), and this works the same on every platform.
+  const vsceEntry = require.resolve("@vscode/vsce/vsce", { paths: [root] });
+  execFileSync(process.execPath, [vsceEntry, "package", "--out", outFile], {
     cwd: tempRoot,
     stdio: "inherit"
   });
   console.log(`Open VSX package written to ${path.relative(root, outFile)} with publisher "${namespace}".`);
+
+  // "--publish" uploads the file just built, so the version never has to be typed by hand.
+  if (process.argv.includes("--publish")) {
+    if (!process.env.OVSX_PAT) {
+      fail("Set OVSX_PAT to publish to Open VSX.");
+    }
+    const ovsxEntry = require.resolve("ovsx/bin/ovsx", { paths: [root] });
+    execFileSync(process.execPath, [ovsxEntry, "publish", outFile], { cwd: root, stdio: "inherit" });
+  }
 } finally {
   fs.rmSync(tempRoot, { recursive: true, force: true });
 }

@@ -36,14 +36,16 @@ if (!ovsxPat) {
   fail("Set OVSX_PAT to an Open VSX token with publish rights for this namespace.");
 }
 
-run("npx", ["vsce", "verify-pat", vscodePublisher, "--pat", vscePat], "VS Code Marketplace publisher", vscodePublisher);
-run("npx", ["ovsx", "--pat", ovsxPat, "verify-pat", openVsxNamespace], "Open VSX namespace", openVsxNamespace);
+// Node runs each CLI's JavaScript entry directly: "npx" is a .cmd shim on Windows, which
+// execFileSync cannot start without a shell.
+run(require.resolve("@vscode/vsce/vsce", { paths: [root] }), ["verify-pat", vscodePublisher, "--pat", vscePat], "VS Code Marketplace publisher", vscodePublisher);
+run(require.resolve("ovsx/bin/ovsx", { paths: [root] }), ["--pat", ovsxPat, "verify-pat", openVsxNamespace], "Open VSX namespace", openVsxNamespace);
 
 console.log(`Publisher checks passed: VS Code Marketplace "${vscodePublisher}", Open VSX "${openVsxNamespace}".`);
 
-function run(command, args, label, id) {
+function run(entry, args, label, id) {
   try {
-    execFileSync(command, args, {
+    execFileSync(process.execPath, [entry, ...args], {
       cwd: root,
       stdio: "inherit"
     });
